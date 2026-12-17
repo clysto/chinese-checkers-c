@@ -87,6 +87,12 @@ void cc_eval_diff(const struct game_t *game, int diff[EVAL_FEATURE_COUNT], int *
 int cc_eval_combine(const int diff[EVAL_FEATURE_COUNT], int phase, const int *mg,
                     const int *eg);
 
+/* Per-side tapered scores using EVAL_W_MG / EVAL_W_EG and the same phase as
+ * cc_eval_diff. Tempo is awarded to the side about to move, so the red score
+ * minus the green score matches cc_eval_combine of that diff, within one point
+ * of integer rounding. NULL score pointers are skipped. */
+void cc_eval_side_scores(const struct game_t *game, int *red_score, int *green_score);
+
 int cc_sym_id(int square);
 
 /* 0: one shared lockless cache. 1: a private cache per thread. */

@@ -556,6 +556,17 @@ void cc_eval_features(const struct board_t *board, enum color_t color,
   }
 }
 
+static int tapered_phase(int red_prog, int green_prog) {
+  int ph = red_prog + green_prog - 40;
+  if (ph < 0) {
+    ph = 0;
+  }
+  if (ph > EVAL_PHASE_MAX) {
+    ph = EVAL_PHASE_MAX;
+  }
+  return ph;
+}
+
 void cc_eval_diff(const struct game_t *game, int diff[EVAL_FEATURE_COUNT], int *phase) {
   int red[EVAL_FEATURE_COUNT];
   int green[EVAL_FEATURE_COUNT];
@@ -567,15 +578,36 @@ void cc_eval_diff(const struct game_t *game, int diff[EVAL_FEATURE_COUNT], int *
     diff[i] = red[i] - green[i];
   }
   diff[EVAL_FT_TEMPO] = game->turn == PIECE_RED ? 1 : -1;
-  int ph = red_prog + green_prog - 40;
-  if (ph < 0) {
-    ph = 0;
-  }
-  if (ph > EVAL_PHASE_MAX) {
-    ph = EVAL_PHASE_MAX;
-  }
   if (phase != NULL) {
-    *phase = ph;
+    *phase = tapered_phase(red_prog, green_prog);
+  }
+}
+
+void cc_eval_side_scores(const struct game_t *game, int *red_score, int *green_score) {
+  int red_value = 0;
+  int green_value = 0;
+  if (game != NULL) {
+    int red[EVAL_FEATURE_COUNT];
+    int green[EVAL_FEATURE_COUNT];
+    int red_prog = 0;
+    int green_prog = 0;
+    cc_eval_features(&game->board, PIECE_RED, red, &red_prog);
+    cc_eval_features(&game->board, PIECE_GREEN, green, &green_prog);
+    /* Tempo belongs to whoever is about to move, matching cc_eval_diff. */
+    if (game->turn == PIECE_RED) {
+      red[EVAL_FT_TEMPO] = 1;
+    } else if (game->turn == PIECE_GREEN) {
+      green[EVAL_FT_TEMPO] = 1;
+    }
+    int phase = tapered_phase(red_prog, green_prog);
+    red_value = cc_eval_combine(red, phase, NULL, NULL);
+    green_value = cc_eval_combine(green, phase, NULL, NULL);
+  }
+  if (red_score != NULL) {
+    *red_score = red_value;
+  }
+  if (green_score != NULL) {
+    *green_score = green_value;
   }
 }
 

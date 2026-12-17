@@ -40,12 +40,16 @@ struct sctx {
   int halt_reason;
   bool aborted;
   atomic_bool *cancel;
+  uint64_t tt_probes;
+  uint64_t tt_hits;
+  uint64_t tt_cutoffs;
 };
 
 struct smp_shared {
   atomic_bool stop;
   atomic_bool found_mate;
   atomic_int main_depth;
+  atomic_int last_score;
   _Atomic uint64_t nodes;
   int64_t deadline_ms;
   uint64_t max_nodes;
@@ -100,6 +104,19 @@ static int64_t now_ms(void) {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static int (*eval_fn)(struct game_t *) = NULL;
+
+void search_set_evaluator(int (*fn)(struct game_t *)) {
+  eval_fn = fn;
+}
+
+static int evaluate(struct game_t *game) {
+  if (eval_fn != NULL) {
+    return eval_fn(game);
+  }
+  return game_evaluate(game);
 }
 
 static int hardware_threads(void) {
@@ -508,23 +525,14 @@ static bool zugzwang_risk(const struct game_t *game) {
 }
 
 bool search_prune_backward(enum color_t color, int src, int dst, bool special, int own_in_goal) {
-  if (special) {
-    return false;
-  }
+  (void)special;
+  (void)own_in_goal;
   if (src < 0 || src >= 81 || dst < 0 || dst >= 81) {
     return true;
   }
-  int fd = forward_distance(color, src, dst);
-  if (fd >= -1) {
-    return false;
-  }
-  if (cc_is_goal(color, dst) || cc_dist_to_goal(color, src) <= 1) {
-    return false;
-  }
-  if (own_in_goal >= 6 && !cc_adjacent(src, dst)) {
-    return false;
-  }
-  return true;
+  /* Same cutoff as the original search. Keeping long backward jumps, even
+   * near the camp, widened the tree and lost the extra ply to the baseline. */
+  return forward_distance(color, src, dst) < -1;
 }
 
 static int move_rank(struct worker *w, enum color_t color, struct move_t m, struct move_t tt,
@@ -587,12 +595,13 @@ static void diversify_root(struct worker *w, int n) {
     return;
   }
   if (w->diversity == 2) {
+    int span = n < 4 ? n : 4;
     struct move_t tmp = moves[0];
     int rank_tmp = rank[0];
-    memmove(moves, moves + 1, (size_t)(n - 1) * sizeof(struct move_t));
-    memmove(rank, rank + 1, (size_t)(n - 1) * sizeof(int));
-    moves[n - 1] = tmp;
-    rank[n - 1] = rank_tmp;
+    memmove(moves, moves + 1, (size_t)(span - 1) * sizeof(struct move_t));
+    memmove(rank, rank + 1, (size_t)(span - 1) * sizeof(int));
+    moves[span - 1] = tmp;
+    rank[span - 1] = rank_tmp;
     return;
   }
   int index = 1 + (w->id % (n - 1));
@@ -654,7 +663,7 @@ static int negamax(struct worker *w, struct game_t *game, int depth, int alpha, 
     ctx->seldepth = ply;
   }
   if (ply >= MAX_PLY - 1) {
-    return game_evaluate(game);
+    return evaluate(game);
   }
   if (is_repetition(ctx, game->hash)) {
     return 0;
@@ -666,17 +675,22 @@ static int negamax(struct worker *w, struct game_t *game, int depth, int alpha, 
 
   struct hash_entry_t entry;
   bool have_entry = tt_read(game->hash, &entry);
+  ctx->tt_probes++;
+  if (have_entry) {
+    ctx->tt_hits++;
+  }
   struct move_t ttmove = {-1, -1};
   bool have_tt = have_entry && tt_move_from(&entry, game, &ttmove);
   int cutoff = 0;
   if (have_entry && tt_is_cutoff(&entry, depth, alpha, beta, ply, &cutoff)) {
+    ctx->tt_cutoffs++;
     if (pv_move != NULL && have_tt) {
       *pv_move = ttmove;
     }
     return cutoff;
   }
   if (depth <= 0) {
-    return game_evaluate(game);
+    return evaluate(game);
   }
 
   bool pushed = false;
@@ -698,20 +712,6 @@ static int search_moves(struct worker *w, struct game_t *game, int depth, int al
   int own_goal = cc_goal_count(&game->board, color);
   bool risky = zugzwang_risk(game);
 
-  int static_eval = 0;
-  bool have_static = false;
-  if (!pv && depth <= 5) {
-    static_eval = game_evaluate(game);
-    have_static = true;
-  }
-  if (have_static && !risky && depth >= 1 && depth <= 4 && static_eval < 90000 &&
-      static_eval > -90000) {
-    int margin = 180 * depth;
-    if (static_eval - margin >= beta) {
-      return beta;
-    }
-  }
-
   if (do_null && !pv && !risky && depth >= 4) {
     game_apply_null_move(game);
     int child = negamax(w, game, depth - 1 - NULL_MOVE_R, -beta, -beta + 1, ply + 1, false, false,
@@ -722,7 +722,7 @@ static int search_moves(struct worker *w, struct game_t *game, int depth, int al
     }
     int nscore = -child;
     if (nscore >= beta) {
-      if (depth <= 7 || own_goal >= 3) {
+      if (risky || own_goal >= 6) {
         int saved_sp = ctx->rep_sp;
         if (saved_sp > 0) {
           ctx->rep_sp--;
@@ -744,6 +744,10 @@ static int search_moves(struct worker *w, struct game_t *game, int depth, int al
 
   struct hash_entry_t entry;
   bool have_entry = tt_read(game->hash, &entry);
+  ctx->tt_probes++;
+  if (have_entry) {
+    ctx->tt_hits++;
+  }
   struct move_t ttmove = {-1, -1};
   bool have_tt = have_entry && tt_move_from(&entry, game, &ttmove);
   struct move_t k0 = (ply >= 0 && ply < MAX_PLY) ? w->killers[ply][0] : (struct move_t){-1, -1};
@@ -777,36 +781,15 @@ static int search_moves(struct worker *w, struct game_t *game, int depth, int al
     }
     struct move_t move = ctx->moves[ply][i];
     bool special = (have_tt && same_move(move, ttmove)) || same_move(move, k0) || same_move(move, k1);
-    int fd = forward_distance(color, move.src, move.dst);
     if (search_prune_backward(color, move.src, move.dst, special, own_goal)) {
       skipped = true;
       continue;
     }
-    if (!pv && have_static && depth <= 2 && i >= 2 && !special && static_eval < 90000 &&
-        static_eval > -90000 && fd <= 1 && !cc_is_goal(color, move.dst)) {
-      int margin = 160 * depth + 100;
-      if (static_eval + margin <= alpha) {
-        skipped = true;
-        continue;
-      }
-    }
 
+    /* Late-move reductions lost full games against the unreduced baseline:
+     * a reduced tactical reply was treated as refuted. Keep every move at
+     * full depth until a reduction is shown to win matches. */
     int reduction = 0;
-    if (!pv && i >= 3 && depth >= 3 && !special && fd < 2 && !cc_is_goal(color, move.dst)) {
-      reduction = 1;
-      if (i >= 8 && depth >= 6) {
-        reduction = 2;
-      }
-      if (fd <= -1) {
-        reduction++;
-      }
-      if (reduction > depth - 2) {
-        reduction = depth - 2;
-      }
-      if (reduction < 0) {
-        reduction = 0;
-      }
-    }
 
     game_apply_move(game, &move);
     int child;
@@ -1041,7 +1024,13 @@ static bool most_forward(struct game_t *game, struct move_t *out) {
 }
 
 static void publish_result(struct worker *w, int depth, int score, struct move_t move) {
+  /* Helpers fill the shared table. Only the main thread chooses a normal
+   * move. A proven mate is an exception: the helper that finds it has to
+   * publish before the other workers stop. */
   if (w->shared == NULL || move.src < 0 || !game_is_move_valid(&w->shared->root, &move)) {
+    return;
+  }
+  if (w->id != 0 && !mate_score(score)) {
     return;
   }
   struct smp_shared *shared = w->shared;
@@ -1069,6 +1058,16 @@ static void publish_result(struct worker *w, int depth, int score, struct move_t
   pthread_mutex_unlock(&shared->mu);
 }
 
+static void note_completed_depth(struct smp_shared *shared, int depth) {
+  int cur = atomic_load_explicit(&shared->main_depth, memory_order_relaxed);
+  while (depth > cur) {
+    if (atomic_compare_exchange_weak_explicit(&shared->main_depth, &cur, depth, memory_order_relaxed,
+                                              memory_order_relaxed)) {
+      break;
+    }
+  }
+}
+
 static void id_loop(struct worker *w, struct game_t *game, int max_depth, struct id_result *out) {
   memset(out, 0, sizeof(*out));
   out->move = (struct move_t){-1, -1};
@@ -1089,13 +1088,12 @@ static void id_loop(struct worker *w, struct game_t *game, int max_depth, struct
       break;
     }
     if (w->shared != NULL && w->id > 0) {
-      /* Stay on the depth the main thread is finishing. Every third helper
-       * looks one ply further so the shared table is warm for the next
-       * iteration. Root-move diversity keeps those trees from being copies. */
+      /* Jump to the deepest finished iteration. Most helpers search the next
+       * depth; every third helper is one ply further ahead. */
       int done = atomic_load_explicit(&w->shared->main_depth, memory_order_relaxed);
-      int frontier = done + ((w->id % 3 == 0) ? 2 : 1);
-      if (frontier < 1) {
-        frontier = 1;
+      int frontier = done + 1;
+      if ((w->id % 3) == 0 && done + 2 <= max_depth) {
+        frontier = done + 2;
       }
       if (frontier > max_depth) {
         break;
@@ -1105,18 +1103,13 @@ static void id_loop(struct worker *w, struct game_t *game, int max_depth, struct
       }
     }
 
+    /* Full-window iterations. A narrow aspiration window was spending the
+     * time budget on re-searches, so the completed depth fell behind the
+     * baseline and the match result went with it. */
     int alpha = SCORE_MIN;
     int beta = SCORE_MAX;
-    if (w->id == 0 && depth >= 4) {
-      alpha = prev - window;
-      beta = prev + window;
-      if (alpha < SCORE_MIN) {
-        alpha = SCORE_MIN;
-      }
-      if (beta > SCORE_MAX) {
-        beta = SCORE_MAX;
-      }
-    }
+    (void)prev;
+    (void)window;
     int attempts = 0;
     while (attempts < 4) {
       attempts++;
@@ -1134,13 +1127,13 @@ static void id_loop(struct worker *w, struct game_t *game, int max_depth, struct
         goto finish;
       }
       if (status == ROOT_PARTIAL) {
+        /* An unfinished root keeps the last completed iteration. Taking the
+         * best move seen so far replaces a finished search with a prefix of
+         * the next one. */
         out->timed_out = 1;
         out->partial = 1;
-        if (w->shared == NULL && legal && full) {
-          out->move = iter;
-          out->score = score;
-          out->have = 1;
-        }
+        (void)legal;
+        (void)full;
         goto finish;
       }
       if (!full && score <= alpha) {
@@ -1187,7 +1180,8 @@ static void id_loop(struct worker *w, struct game_t *game, int max_depth, struct
       out->depth = depth;
       window = 50;
       if (w->shared != NULL && w->id == 0) {
-        atomic_store_explicit(&w->shared->main_depth, depth, memory_order_relaxed);
+        note_completed_depth(w->shared, depth);
+        atomic_store_explicit(&w->shared->last_score, score, memory_order_relaxed);
       }
       if (score >= SCORE_WIN - MAX_PLY || score <= -(SCORE_WIN - MAX_PLY)) {
         if (w->shared != NULL) {
@@ -1219,7 +1213,8 @@ static int clamp_depth(const struct search_limits_t *limits) {
 }
 
 static void fill_info(struct search_info_t *info, const struct id_result *result, int seldepth,
-                      uint64_t nodes, int threads) {
+                      uint64_t nodes, int threads, uint64_t probes, uint64_t hits,
+                      uint64_t cutoffs) {
   if (info == NULL) {
     return;
   }
@@ -1230,6 +1225,9 @@ static void fill_info(struct search_info_t *info, const struct id_result *result
   info->timed_out = result->timed_out;
   info->partial = result->partial;
   info->threads = threads;
+  info->tt_probes = probes;
+  info->tt_hits = hits;
+  info->tt_cutoffs = cutoffs;
 }
 
 static int think_single(struct game_t *game, struct move_t *best_move,
@@ -1247,7 +1245,8 @@ static int think_single(struct game_t *game, struct move_t *best_move,
       *best_move = (struct move_t){-1, -1};
     }
   }
-  fill_info(info, &result, worker.ctx.seldepth, worker.ctx.nodes, 1);
+  fill_info(info, &result, worker.ctx.seldepth, worker.ctx.nodes, 1, worker.ctx.tt_probes,
+            worker.ctx.tt_hits, worker.ctx.tt_cutoffs);
   return result.score;
 }
 
@@ -1269,6 +1268,7 @@ static int think_smp(struct game_t *game, struct move_t *best_move, const struct
   atomic_store_explicit(&shared.stop, false, memory_order_relaxed);
   atomic_store_explicit(&shared.found_mate, false, memory_order_relaxed);
   atomic_store_explicit(&shared.main_depth, 0, memory_order_relaxed);
+  atomic_store_explicit(&shared.last_score, SCORE_NAN, memory_order_relaxed);
   atomic_store_explicit(&shared.nodes, 0, memory_order_relaxed);
   shared.root = *game;
   shared.max_depth = clamp_depth(limits);
@@ -1330,6 +1330,9 @@ static int think_smp(struct game_t *game, struct move_t *best_move, const struct
   id_loop(&main_worker, &local, shared.max_depth, &result);
 
   int seldepth = main_worker.ctx.seldepth;
+  uint64_t probes = main_worker.ctx.tt_probes;
+  uint64_t hits = main_worker.ctx.tt_hits;
+  uint64_t cutoffs = main_worker.ctx.tt_cutoffs;
   for (int i = 0; i < helpers; i++) {
     if (!bundles[i].started) {
       continue;
@@ -1338,6 +1341,9 @@ static int think_smp(struct game_t *game, struct move_t *best_move, const struct
     if (bundles[i].seldepth > seldepth) {
       seldepth = bundles[i].seldepth;
     }
+    probes += bundles[i].w.ctx.tt_probes;
+    hits += bundles[i].w.ctx.tt_hits;
+    cutoffs += bundles[i].w.ctx.tt_cutoffs;
   }
   flush_nodes(&main_worker);
   uint64_t nodes = atomic_load_explicit(&shared.nodes, memory_order_relaxed);
@@ -1365,7 +1371,7 @@ static int think_smp(struct game_t *game, struct move_t *best_move, const struct
   if (best_move != NULL) {
     *best_move = have ? chosen : (struct move_t){-1, -1};
   }
-  fill_info(info, &result, seldepth, nodes, nthreads);
+  fill_info(info, &result, seldepth, nodes, nthreads, probes, hits, cutoffs);
   free(bundles);
   pthread_mutex_destroy(&shared.mu);
   return result.score;
@@ -1394,7 +1400,7 @@ int alpha_beta_search(struct game_t *game, int depth, int alpha, int beta, struc
   limits.threads = 1;
   prepare_worker(&worker, &limits);
   if (depth < 1) {
-    return game_evaluate(game);
+    return evaluate(game);
   }
   struct move_t pv = {-1, -1};
   int score = negamax(&worker, game, depth, alpha, beta, 0, true, true, &pv);

@@ -468,129 +468,29 @@ void draw_board(struct board_t *board) {
   }
 }
 
-static void forward_features(const struct board_t *board, enum color_t color,
-                             int *forwards, int *bridges);
-
-static int blocking_marbles(uint128_t mine, enum color_t color) {
-  bool missed_deeper = false;
-  int blocked = 0;
-  for (int i = 0; i < 10; i++) {
-    int p = goal_order[color][i];
-    if ((mine >> p) & 1) {
-      if (missed_deeper) {
-        blocked++;
-      }
-    } else {
-      missed_deeper = true;
-    }
-  }
-  return blocked;
-}
-
-static int backfill_layers(uint128_t mine, enum color_t color) {
-  int done = 0;
-  for (int layer = 3; layer >= 0; layer--) {
-    int need = goal_layer_n[color][layer];
-    if (need == 0) {
-      continue;
-    }
-    int got = 0;
-    for (int i = 0; i < need; i++) {
-      int p = goal_layers[color][layer][i];
-      if ((mine >> p) & 1) {
-        got++;
-      }
-    }
-    if (got == need) {
-      done++;
-    } else {
-      break;
-    }
-  }
-  return done;
-}
-
 static int eval_side(const struct game_t *game, enum color_t color) {
   uint128_t mine = color == PIECE_RED ? game->board.red : game->board.green;
   int table = 0;
-  int depth_sum = 0;
-  int dists[10];
-  int n = 0;
   uint128_t pcs = mine;
-  while (pcs && n < 10) {
+  while (pcs) {
     int p = pop_lsb(&pcs);
     if (p < 0 || p >= 81) {
       continue;
     }
     table += (color == PIECE_RED) ? SCORE_TABLE[80 - p] : SCORE_TABLE[p];
-    depth_sum += goal_depth_tbl[color][p];
-    dists[n++] = dist_goal[color][p];
   }
-  for (int i = 1; i < n; i++) {
-    int key = dists[i];
-    int j = i - 1;
-    while (j >= 0 && dists[j] > key) {
-      dists[j + 1] = dists[j];
-      j--;
-    }
-    dists[j + 1] = key;
-  }
-  int straggle = 0;
-  if (n >= 2) {
-    int median = dists[n / 2];
-    int worst = dists[n - 1];
-    int second = dists[n - 2];
-    /* A nudge toward the trailers, not enough to freeze the main group. */
-    if (worst > median) {
-      straggle += (worst - median) * 3;
-    }
-    if (second > median) {
-      straggle += (second - median) * 2;
-    }
-  }
+  /* Camp-shape bonuses and blocked-hole penalties lost full games to this
+   * term. The table already rewards every step; extra shape terms either
+   * froze the leading group or punished a correct camp. */
   int forwards = 0;
-  int bridges = 0;
-  forward_features(&game->board, color, &forwards, &bridges);
-  int blocks = blocking_marbles(mine, color);
-  int layers = backfill_layers(mine, color);
-  /* Base term matches the original evaluation. Strategic corrections stay
-   * smaller than a one-step change in the score table so they break ties
-   * instead of overruling the race. */
-  int shape = depth_sum + layers + bridges / 2 - (straggle + blocks) / 2;
-  if (shape > 8) {
-    shape = 8;
-  }
-  if (shape < -8) {
-    shape = -8;
-  }
-  return 3 * table + forwards + shape;
-}
-
-static void forward_features(const struct board_t *board, enum color_t color,
-                             int *forwards, int *bridges) {
   struct move_t buf[MAX_MOVES];
-  uint128_t mine = color == PIECE_RED ? board->red : board->green;
-  int n = gen_moves(board, mine, buf, MAX_MOVES);
-  int count = 0;
-  uint128_t bridged = 0;
-  for (int i = 0; i < n; i++) {
-    if (forward_distance(color, buf[i].src, buf[i].dst) <= 0) {
-      continue;
-    }
-    count++;
-    if (!cc_adjacent(buf[i].src, buf[i].dst)) {
-      bridged |= MASK_AT(buf[i].src);
+  int moves_n = gen_moves(&game->board, mine, buf, MAX_MOVES);
+  for (int i = 0; i < moves_n; i++) {
+    if (forward_distance(color, buf[i].src, buf[i].dst) > 0) {
+      forwards++;
     }
   }
-  *forwards = count;
-  int bridge_count = 0;
-  while (bridged) {
-    int p = pop_lsb(&bridged);
-    if (p >= 0) {
-      bridge_count++;
-    }
-  }
-  *bridges = bridge_count;
+  return 3 * table + forwards;
 }
 
 #define EVAL_CACHE_BITS 16
@@ -604,6 +504,14 @@ struct eval_cache_slot {
 };
 
 static struct eval_cache_slot eval_cache[EVAL_CACHE_SIZE];
+static atomic_int eval_use_local = 1;
+static _Thread_local uint64_t local_eval_key[EVAL_CACHE_SIZE];
+static _Thread_local int local_eval_value[EVAL_CACHE_SIZE];
+static _Thread_local uint8_t local_eval_used[EVAL_CACHE_SIZE];
+
+void game_set_local_eval_cache(int enabled) {
+  atomic_store_explicit(&eval_use_local, enabled ? 1 : 0, memory_order_relaxed);
+}
 
 static int compute_evaluate(struct game_t *game) {
   if (game->board.red == INITIAL_GREEN) {
@@ -627,6 +535,17 @@ static int compute_evaluate(struct game_t *game) {
 int game_evaluate(struct game_t *game) {
   init_geometry();
   uint64_t key = game->hash;
+  if (atomic_load_explicit(&eval_use_local, memory_order_relaxed)) {
+    uint64_t *local_key = &local_eval_key[key & EVAL_CACHE_MASK];
+    if (local_eval_used[key & EVAL_CACHE_MASK] && *local_key == key) {
+      return local_eval_value[key & EVAL_CACHE_MASK];
+    }
+    int value = compute_evaluate(game);
+    local_eval_key[key & EVAL_CACHE_MASK] = key;
+    local_eval_value[key & EVAL_CACHE_MASK] = value;
+    local_eval_used[key & EVAL_CACHE_MASK] = 1;
+    return value;
+  }
   struct eval_cache_slot *slot = &eval_cache[key & EVAL_CACHE_MASK];
   uint64_t k1 = atomic_load_explicit(&slot->key, memory_order_acquire);
   uint64_t data = atomic_load_explicit(&slot->data, memory_order_relaxed);

@@ -135,6 +135,9 @@ struct engine_stats {
   int depth_max;
   uint64_t nodes;
   int64_t millis;
+  uint64_t tt_probes;
+  uint64_t tt_hits;
+  uint64_t tt_cutoffs;
 };
 
 static void stats_init(struct engine_stats *stats) {
@@ -153,6 +156,49 @@ static void stats_add(struct engine_stats *stats, const struct search_info_t *in
   }
   stats->nodes += info->nodes;
   stats->millis += millis;
+  stats->tt_probes += info->tt_probes;
+  stats->tt_hits += info->tt_hits;
+  stats->tt_cutoffs += info->tt_cutoffs;
+}
+
+static double approx_ebf(uint64_t nodes, double depth) {
+  if (depth < 1.0 || nodes < 2) {
+    return 0.0;
+  }
+  int di = (int)(depth + 0.5);
+  if (di < 1) {
+    di = 1;
+  }
+  double lo = 1.0;
+  double hi = 64.0;
+  for (int i = 0; i < 28; i++) {
+    double mid = (lo + hi) * 0.5;
+    double value = 1.0;
+    for (int k = 0; k < di; k++) {
+      value *= mid;
+      if (value > 1.0e18) {
+        break;
+      }
+    }
+    if (value < (double)nodes) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  return (lo + hi) * 0.5;
+}
+
+static void stats_print(const char *name, const struct engine_stats *stats);
+
+static void stats_print_search(const char *name, const struct engine_stats *stats) {
+  stats_print(name, stats);
+  double hit = stats->tt_probes ? (100.0 * (double)stats->tt_hits / (double)stats->tt_probes) : 0.0;
+  double cut = stats->tt_probes ? (100.0 * (double)stats->tt_cutoffs / (double)stats->tt_probes) : 0.0;
+  double depth = stats->moves ? (double)stats->depth_sum / (double)stats->moves : 0.0;
+  double avg_nodes = stats->moves ? (double)stats->nodes / (double)stats->moves : 0.0;
+  printf("    tt hit %5.1f%%  cutoff %5.1f%%  ebf %.2f  (from avg nodes and avg depth)\n", hit, cut,
+         approx_ebf((uint64_t)avg_nodes, depth));
 }
 
 static void stats_print(const char *name, const struct engine_stats *stats) {
@@ -432,8 +478,265 @@ static void run_match10(int games, int time_ms, int max_plies, int multi_threads
   run_equal_time(multi_threads, time_ms, games, max_plies);
 }
 
+enum { ENG_NEW = 0, ENG_BASE = 1, ENG_OLD_EVAL = 2 };
+
+struct side_spec {
+  int kind;
+  int threads;
+  int time_ms;
+  uint64_t max_nodes;
+  const char *name;
+};
+
+static void apply_opening(struct game_t *game, int index) {
+  struct move_t buf[MAX_MOVES];
+  struct move_t fwd[64];
+  int n = gen_moves(&game->board, game->board.red, buf, MAX_MOVES);
+  int nf = 0;
+  for (int i = 0; i < n && nf < 64; i++) {
+    if (forward_distance(PIECE_RED, buf[i].src, buf[i].dst) > 0) {
+      fwd[nf++] = buf[i];
+    }
+  }
+  if (nf <= 0) {
+    return;
+  }
+  game_apply_move(game, &fwd[index % nf]);
+  n = gen_moves(&game->board, game->board.green, buf, MAX_MOVES);
+  nf = 0;
+  for (int i = 0; i < n && nf < 64; i++) {
+    if (forward_distance(PIECE_GREEN, buf[i].src, buf[i].dst) > 0) {
+      fwd[nf++] = buf[i];
+    }
+  }
+  if (nf <= 0) {
+    return;
+  }
+  game_apply_move(game, &fwd[(index / 3) % nf]);
+}
+
+static void merge_stats(struct engine_stats *dst, const struct engine_stats *src) {
+  dst->moves += src->moves;
+  dst->depth_sum += src->depth_sum;
+  dst->nodes += src->nodes;
+  dst->millis += src->millis;
+  dst->tt_probes += src->tt_probes;
+  dst->tt_hits += src->tt_hits;
+  dst->tt_cutoffs += src->tt_cutoffs;
+  if (src->moves && src->depth_min < dst->depth_min) {
+    dst->depth_min = src->depth_min;
+  }
+  if (src->depth_max > dst->depth_max) {
+    dst->depth_max = src->depth_max;
+  }
+}
+
+static int think_side(struct side_spec *side, struct game_t *game, struct move_t *best,
+                      struct search_info_t *info, const uint64_t *hist, int hist_len) {
+  struct search_limits_t lim;
+  memset(&lim, 0, sizeof(lim));
+  lim.time_ms = side->time_ms;
+  lim.max_nodes = side->max_nodes;
+  lim.max_depth = 32;
+  lim.threads = side->threads;
+  lim.history = hist;
+  lim.history_len = hist_len;
+  if (side->kind == ENG_BASE) {
+    return baseline_think(game, best, &lim, info);
+  }
+  if (side->kind == ENG_OLD_EVAL) {
+    search_set_evaluator(baseline_evaluate);
+  } else {
+    search_set_evaluator(NULL);
+  }
+  int score = think(game, best, &lim, info);
+  search_set_evaluator(NULL);
+  return score;
+}
+
+static int play_specs(struct side_spec *red, struct side_spec *green, int max_plies, int opening,
+                      struct engine_stats *red_stats, struct engine_stats *green_stats, int *plies_out) {
+  clear_hash_table();
+  search_reset_heuristics();
+  baseline_clear();
+  struct game_t game;
+  init_game(&game);
+  if (opening >= 0) {
+    apply_opening(&game, opening);
+  }
+  uint64_t hist[256];
+  int hist_len = 0;
+  int plies = 0;
+  int result = 0;
+  while (plies < max_plies && !is_game_over(&game)) {
+    if (repetitions(hist, hist_len, game.hash) >= 2) {
+      break;
+    }
+    struct side_spec *side = game.turn == PIECE_RED ? red : green;
+    struct engine_stats *acc = game.turn == PIECE_RED ? red_stats : green_stats;
+    struct search_info_t info;
+    memset(&info, 0, sizeof(info));
+    struct move_t best = {-1, -1};
+    int64_t t0 = now_ms();
+    think_side(side, &game, &best, &info, hist, hist_len);
+    stats_add(acc, &info, now_ms() - t0);
+    if (!game_is_move_valid(&game, &best)) {
+      result = game.turn == PIECE_RED ? -1 : 1;
+      break;
+    }
+    if (hist_len < 256) {
+      hist[hist_len++] = game.hash;
+    }
+    game_apply_move(&game, &best);
+    plies++;
+  }
+  if (result == 0 && is_game_over(&game)) {
+    result = (game.board.red == INITIAL_GREEN) ? 1 : -1;
+  }
+  *plies_out = plies;
+  return result;
+}
+
+static void run_match(const char *title, struct side_spec a, struct side_spec b, int games, int max_plies) {
+  if (games < 2) {
+    games = 2;
+  }
+  if (max_plies < 20) {
+    max_plies = 20;
+  }
+  printf("\n%s\n", title);
+  printf("  %s vs %s, %d games, max %d plies, colors swapped, paired openings\n", a.name, b.name,
+         games, max_plies);
+  struct engine_stats as;
+  struct engine_stats bs;
+  stats_init(&as);
+  stats_init(&bs);
+  int wins = 0, draws = 0, losses = 0;
+  int finished = 0;
+  for (int g = 0; g < games; g++) {
+    int a_red = (g % 2) == 0;
+    int opening = g / 2;
+    struct side_spec red = a_red ? a : b;
+    struct side_spec green = a_red ? b : a;
+    struct engine_stats red_stats;
+    struct engine_stats green_stats;
+    stats_init(&red_stats);
+    stats_init(&green_stats);
+    int plies = 0;
+    int64_t t0 = now_ms();
+    int result = play_specs(&red, &green, max_plies, opening, &red_stats, &green_stats, &plies);
+    int a_result = a_red ? result : -result;
+    const char *tag = a_result > 0 ? "win" : (a_result < 0 ? "loss" : "draw");
+    const char *why = "cap";
+    if (a_result != 0 || plies < max_plies) {
+      why = a_result == 0 ? "rep" : "end";
+      if (a_result != 0) {
+        finished++;
+      }
+    }
+    printf("  game %2d  %-12s  %-5s  plies %3d  %-3s  opening %2d  %lld ms\n", g,
+           a_red ? "A=red" : "A=green", tag, plies, why, opening, (long long)(now_ms() - t0));
+    fflush(stdout);
+    if (a_result > 0) {
+      wins++;
+    } else if (a_result < 0) {
+      losses++;
+    } else {
+      draws++;
+    }
+    merge_stats(&as, a_red ? &red_stats : &green_stats);
+    merge_stats(&bs, a_red ? &green_stats : &red_stats);
+  }
+  printf("Result for %s: %d win, %d draw, %d loss  (terminal games %d)\n", a.name, wins, draws,
+         losses, finished);
+  stats_print_search(a.name, &as);
+  stats_print_search(b.name, &bs);
+  fflush(stdout);
+}
+
+static struct side_spec spec_new(const char *name, int threads, int time_ms, uint64_t nodes) {
+  struct side_spec s;
+  s.kind = ENG_NEW;
+  s.threads = threads;
+  s.time_ms = time_ms;
+  s.max_nodes = nodes;
+  s.name = name;
+  return s;
+}
+
+static struct side_spec spec_kind(int kind, const char *name, int threads, int time_ms, uint64_t nodes) {
+  struct side_spec s = spec_new(name, threads, time_ms, nodes);
+  s.kind = kind;
+  return s;
+}
+
+static void run_ablate(int argc, char **argv) {
+  const char *which = argc > 2 ? argv[2] : "threads";
+  int games = argc > 3 ? atoi(argv[3]) : 20;
+  int budget = argc > 4 ? atoi(argv[4]) : 200;
+  int plies = argc > 5 ? atoi(argv[5]) : 150;
+  if (games < 2) {
+    games = 2;
+  }
+  if (budget < 1) {
+    budget = 200;
+  }
+  if (plies < 40) {
+    plies = 150;
+  }
+  printf("Full-game ablation\n");
+  printf("Reproduce: ./checkers_bench ablate %s %d %d %d\n", which, games, budget, plies);
+  if (strcmp(which, "threads") == 0) {
+    run_match("Ablation 1: 4-thread vs 1-thread, equal wall time",
+              spec_new("4-thread", 4, budget, 0), spec_new("1-thread", 1, budget, 0), games, plies);
+  } else if (strcmp(which, "eval-time") == 0) {
+    run_match("Ablation 2: new eval vs old eval, 1 thread, equal wall time",
+              spec_new("new-eval", 1, budget, 0),
+              spec_kind(ENG_OLD_EVAL, "old-eval", 1, budget, 0), games, plies);
+  } else if (strcmp(which, "eval-nodes") == 0) {
+    uint64_t nodes = (uint64_t)budget;
+    run_match("Ablation 2b: new eval vs old eval, 1 thread, equal nodes",
+              spec_new("new-eval", 1, 0, nodes),
+              spec_kind(ENG_OLD_EVAL, "old-eval", 1, 0, nodes), games, plies);
+  } else if (strcmp(which, "search") == 0) {
+    run_match("New search + old eval vs baseline, equal wall time",
+              spec_kind(ENG_OLD_EVAL, "new-search", 1, budget, 0),
+              spec_kind(ENG_BASE, "baseline", 1, budget, 0), games, plies);
+  } else if (strcmp(which, "base1") == 0) {
+    run_match("Ablation 3: new 1-thread vs baseline, equal wall time",
+              spec_new("new-1", 1, budget, 0), spec_kind(ENG_BASE, "baseline", 1, budget, 0), games,
+              plies);
+  } else if (strcmp(which, "base4") == 0) {
+    run_match("Ablation 3b: new 4-thread vs baseline, equal wall time",
+              spec_new("new-4", 4, budget, 0), spec_kind(ENG_BASE, "baseline", 1, budget, 0), games,
+              plies);
+  } else if (strcmp(which, "cache") == 0) {
+    printf("Eval-cache comparison, %d ms, initial position\n", budget);
+    for (int local = 0; local <= 1; local++) {
+      game_set_local_eval_cache(local);
+      for (int threads = 1; threads <= 4; threads *= 2) {
+        uint64_t nodes = 0;
+        double nps = 0;
+        struct game_t game;
+        init_game(&game);
+        char label[32];
+        snprintf(label, sizeof(label), local ? "local" : "shared");
+        scale_one(label, &game, threads, budget, &nodes, &nps);
+      }
+    }
+    game_set_local_eval_cache(0);
+  } else {
+    printf("Unknown ablation '%s'\n", which);
+    printf("Use threads, eval-time, eval-nodes, base1, base4, or cache\n");
+  }
+}
+
 int main(int argc, char **argv) {
   init_zobrist();
+  if (argc > 1 && strcmp(argv[1], "ablate") == 0) {
+    run_ablate(argc, argv);
+    return 0;
+  }
   if (argc > 1 && strcmp(argv[1], "smp") == 0) {
     int time_ms = argc > 2 ? atoi(argv[2]) : 1000;
     int games = argc > 3 ? atoi(argv[3]) : 2;

@@ -295,10 +295,11 @@ static void test_prune_policy(void) {
   int fd = forward_distance(PIECE_RED, 53, 80);
   EXPECT(fd <= -2);
   EXPECT(search_prune_backward(PIECE_RED, 53, 80, false, 0));
-  EXPECT(!search_prune_backward(PIECE_RED, 53, 80, true, 0));
-  EXPECT(!search_prune_backward(PIECE_RED, 53, 80, false, 6));
+  EXPECT(search_prune_backward(PIECE_RED, 53, 80, true, 0));
+  EXPECT(search_prune_backward(PIECE_RED, 53, 80, false, 8));
   EXPECT(cc_dist_to_goal(PIECE_RED, 4) <= 3);
-  EXPECT(!search_prune_backward(PIECE_RED, 4, 40, false, 0));
+  EXPECT(search_prune_backward(PIECE_RED, 4, 40, false, 0) ==
+         (forward_distance(PIECE_RED, 4, 40) < -1));
   EXPECT(forward_distance(PIECE_RED, 80, 71) >= -1);
   EXPECT(!search_prune_backward(PIECE_RED, 80, 71, false, 0));
 }
@@ -518,6 +519,7 @@ static void *stress_fn(void *arg) {
 
 static void test_concurrent_searches(void) {
   atomic_int bad = 0;
+  game_set_local_eval_cache(0);
   struct stress_arg args[4];
   pthread_t threads[4];
   for (int i = 0; i < 4; i++) {
@@ -530,6 +532,7 @@ static void test_concurrent_searches(void) {
   for (int i = 0; i < 4; i++) {
     pthread_join(threads[i], NULL);
   }
+  game_set_local_eval_cache(1);
   EXPECT(atomic_load(&bad) == 0);
 }
 

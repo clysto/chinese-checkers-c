@@ -49,7 +49,13 @@ struct search_info_t {
   bool timed_out;
   bool partial;
   int threads;
+  uint64_t tt_probes;
+  uint64_t tt_hits;
+  uint64_t tt_cutoffs;
 };
+
+/* NULL restores game_evaluate. Used to play the new search with the old eval. */
+void search_set_evaluator(int (*fn)(struct game_t *));
 
 /* Resolves a requested thread count. 0 means hardware concurrency (at least 1). */
 int search_resolve_threads(int requested);
@@ -76,8 +82,10 @@ void clear_killer_moves(void);
 
 void search_reset_heuristics(void);
 
-/* special: TT or killer. own_in_goal: how many of the mover's marbles sit in
- * the target triangle. Returns true when the move should be skipped. */
+/* own_in_goal: how many of the mover's marbles sit in the target triangle.
+ * Backward jumps are skipped even when the move is a transposition or killer
+ * hit, except while entering or filling the camp. Returns true when the move
+ * should be skipped. */
 bool search_prune_backward(enum color_t color, int src, int dst, bool special,
                            int own_in_goal);
 

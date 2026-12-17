@@ -97,8 +97,24 @@ elseif(ZIG_CROSS_COMPILE_WINDOWS OR WIN32)
   target_include_directories(checkers_gui PRIVATE ${CMAKE_SOURCE_DIR}/external/raylib-5.5_win64_mingw-w64/include)
   target_link_libraries(checkers_gui PRIVATE ${CMAKE_SOURCE_DIR}/external/raylib-5.5_win64_mingw-w64/lib/raylib.dll)
 else()
-  target_include_directories(checkers_gui PRIVATE ${CMAKE_SOURCE_DIR}/external/raylib-5.5_macos/include)
-  target_link_libraries(checkers_gui PRIVATE ${CMAKE_SOURCE_DIR}/external/raylib-5.5_macos/lib/libraylib.dylib)
+  # macOS. The live-resize hook calls GLFW's window-refresh callback. Raylib's
+  # shared library does not export that symbol; the static archive does, because
+  # it contains the bundled GLFW objects. Prefer the archive when it is present
+  # (the official raylib-5.5_macos package ships both). A dylib-only tree still
+  # links, and the hook then stays off.
+  message(STATUS "Linking macOS raylib")
+  set(_raylib_mac "${CMAKE_SOURCE_DIR}/external/raylib-5.5_macos")
+  target_include_directories(checkers_gui PRIVATE "${_raylib_mac}/include")
+  if(EXISTS "${_raylib_mac}/lib/libraylib.a")
+    target_link_libraries(checkers_gui PRIVATE
+      "${_raylib_mac}/lib/libraylib.a"
+      "-framework Cocoa"
+      "-framework IOKit"
+      "-framework CoreVideo"
+      "-framework OpenGL")
+  else()
+    target_link_libraries(checkers_gui PRIVATE "${_raylib_mac}/lib/libraylib.dylib")
+  endif()
 endif()
 
 target_link_libraries(checkers_gui PRIVATE m Threads::Threads)

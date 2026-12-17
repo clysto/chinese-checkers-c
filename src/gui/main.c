@@ -4,7 +4,6 @@
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <math.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -20,12 +19,28 @@
 #define BAR_H 78
 #define HIST_CAP 256
 
+/* GLFW is compiled into raylib. The prebuilt shared library does not export it,
+ * so the declaration is weak: a static link resolves the real callback, and a
+ * dylib-only link leaves the pointer null and still builds. */
+typedef struct GLFWwindow GLFWwindow;
+typedef void (*glfw_refresh_fun)(GLFWwindow *window);
+
+#if defined(__APPLE__)
+#define RAYLIB_WEAK __attribute__((weak_import))
+#elif defined(__GNUC__) || defined(__clang__)
+#define RAYLIB_WEAK __attribute__((weak))
+#else
+#define RAYLIB_WEAK
+#endif
+
+RAYLIB_WEAK glfw_refresh_fun glfwSetWindowRefreshCallback(GLFWwindow *window,
+                                                         glfw_refresh_fun callback);
+
 struct game_t game;
 int selected = -1;
-enum color_t player_color;
+enum color_t player_color = PIECE_RED;
 uint128_t selected_moves = 0;
 struct move_t ai_last_move = {-1, -1};
-struct move_t hint_move = {-1, -1};
 bool game_over = false;
 
 struct played_t {
@@ -41,7 +56,6 @@ static int pos_hist_len = 0;
 static pthread_mutex_t result_mu = PTHREAD_MUTEX_INITIALIZER;
 static struct move_t result_move = {-1, -1};
 static int result_gen = -1;
-static int result_kind = 0;
 static bool result_ready = false;
 static bool search_inflight = false;
 static int search_generation = 0;
@@ -49,13 +63,12 @@ static atomic_bool search_cancel = false;
 static pthread_t search_thread_id;
 static bool search_joinable = false;
 static bool ai_needed = false;
-
-enum { JOB_AI = 0, JOB_HINT = 1 };
+static bool modal_open = false;
+static bool frame_busy = false;
 
 struct search_job {
   struct game_t snapshot;
   int gen;
-  int kind;
   int hist_len;
   uint64_t hist[HIST_CAP];
 };
@@ -80,7 +93,6 @@ static void reset_position(void) {
   selected = -1;
   selected_moves = 0;
   ai_last_move = (struct move_t){-1, -1};
-  hint_move = (struct move_t){-1, -1};
   game_over = false;
 }
 
@@ -89,9 +101,10 @@ static void *search_thread(void *arg) {
   struct move_t best = {-1, -1};
   struct search_limits_t lim;
   memset(&lim, 0, sizeof(lim));
-  lim.time_ms = job->kind == JOB_HINT ? 800 : 5000;
+  lim.time_ms = 5000;
   lim.max_depth = 24;
   lim.threads = 0;
+  lim.verbose = true;
   lim.history = job->hist;
   lim.history_len = job->hist_len;
   lim.cancel = &search_cancel;
@@ -103,7 +116,6 @@ static void *search_thread(void *arg) {
       !atomic_load(&search_cancel)) {
     result_move = best;
     result_gen = job->gen;
-    result_kind = job->kind;
     result_ready = true;
   }
   search_inflight = false;
@@ -125,7 +137,7 @@ static void join_search_thread(void) {
   }
 }
 
-static void start_search(int kind) {
+static void start_search(void) {
   pthread_mutex_lock(&result_mu);
   if (search_inflight || game_over) {
     pthread_mutex_unlock(&result_mu);
@@ -153,7 +165,6 @@ static void start_search(int kind) {
   }
   job->snapshot = game;
   job->gen = search_generation;
-  job->kind = kind;
   job->hist_len = pos_hist_len;
   if (job->hist_len > HIST_CAP) {
     job->hist_len = HIST_CAP;
@@ -186,6 +197,12 @@ static void request_new_game(void) {
   reset_position();
   ai_needed = player_color == PIECE_GREEN;
   pthread_mutex_unlock(&result_mu);
+}
+
+static void choose_color(enum color_t color) {
+  player_color = color;
+  modal_open = false;
+  request_new_game();
 }
 
 static void push_history_and_apply(struct move_t move) {
@@ -224,7 +241,6 @@ static void undo_turn(void) {
     }
   }
   ai_last_move = (struct move_t){-1, -1};
-  hint_move = (struct move_t){-1, -1};
   selected = -1;
   selected_moves = 0;
   game_over = is_game_over(&game);
@@ -242,7 +258,6 @@ static void poll_search(void) {
   }
 
   struct move_t move = {-1, -1};
-  int kind = JOB_AI;
   int gen = -1;
   bool ready = false;
   bool inflight = false;
@@ -252,30 +267,23 @@ static void poll_search(void) {
   if (result_ready && result_gen == search_generation) {
     ready = true;
     move = result_move;
-    kind = result_kind;
     gen = result_gen;
     result_ready = false;
   }
   pthread_mutex_unlock(&result_mu);
 
-  if (ready && gen == search_generation) {
-    if (kind == JOB_HINT && game.turn == player_color && !game_over &&
-        game_is_move_valid(&game, &move)) {
-      hint_move = move;
-    } else if (kind == JOB_AI && game.turn != player_color && !game_over &&
-               game_is_move_valid(&game, &move)) {
-      push_history_and_apply(move);
-      ai_last_move = move;
-      hint_move = (struct move_t){-1, -1};
-      selected = -1;
-      selected_moves = 0;
-      game_over = is_game_over(&game);
-    }
+  if (ready && gen == search_generation && game.turn != player_color && !game_over &&
+      game_is_move_valid(&game, &move)) {
+    push_history_and_apply(move);
+    ai_last_move = move;
+    selected = -1;
+    selected_moves = 0;
+    game_over = is_game_over(&game);
   }
 
   if (!inflight && ai_needed && !game_over && game.turn != player_color) {
     ai_needed = false;
-    start_search(JOB_AI);
+    start_search();
   }
 }
 
@@ -303,7 +311,6 @@ static void handle_click(int p) {
     push_history_and_apply(move);
     selected = -1;
     selected_moves = 0;
-    hint_move = (struct move_t){-1, -1};
     ai_last_move = (struct move_t){-1, -1};
     game_over = is_game_over(&game);
     if (!game_over) {
@@ -437,7 +444,7 @@ static void draw_turn_indicator(Vector2 *corners, float r, float gap) {
   DrawCircleV((Vector2){indicator_x, indicator_y}, indicator_radius, ColorAlpha(base, alpha));
 }
 
-static bool ui_button(Rectangle r, const char *label, bool enabled) {
+static bool ui_button(Rectangle r, const char *label, bool enabled, bool input) {
   Vector2 mouse = GetMousePosition();
   bool hot = enabled && CheckCollisionPointRec(mouse, r);
   Color bg = GetColor(0x4b3110ff);
@@ -447,10 +454,31 @@ static bool ui_button(Rectangle r, const char *label, bool enabled) {
     bg = GetColor(0x6b4423ff);
   }
   DrawRectangleRounded(r, 0.4f, 6, bg);
-  int tw = MeasureText(label, 18);
+  int size = 18;
+  int tw = MeasureText(label, size);
   Color fg = enabled ? GetColor(0xfff6e8ff) : GetColor(0xfff6e888);
-  DrawText(label, (int)(r.x + (r.width - tw) / 2), (int)(r.y + 6), 18, fg);
-  return hot && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+  DrawText(label, (int)(r.x + (r.width - tw) / 2), (int)(r.y + (r.height - size) / 2.0f), size, fg);
+  return input && hot && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+}
+
+static bool color_button(Rectangle r, const char *label, Color fill, Color hot, Color marble_color,
+                          bool input) {
+  Vector2 mouse = GetMousePosition();
+  bool over = CheckCollisionPointRec(mouse, r);
+  DrawRectangleRounded(r, 0.28f, 8, over ? hot : fill);
+  float radius = r.height * 0.28f;
+  Vector2 marble = {r.x + 22.0f, r.y + r.height * 0.5f};
+  DrawCircleV(marble, radius + 2.0f, GetColor(0xfff6e8ff));
+  DrawCircleV(marble, radius, marble_color);
+  int size = 20;
+  int tw = MeasureText(label, size);
+  float text_x = marble.x + radius + 10.0f;
+  float text_w = r.x + r.width - 8.0f - text_x;
+  if (text_w > tw) {
+    text_x += (text_w - tw) * 0.5f;
+  }
+  DrawText(label, (int)text_x, (int)(r.y + (r.height - size) / 2.0f), size, GetColor(0xfff6e8ff));
+  return input && over && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
 }
 
 static const char *status_text(bool searching) {
@@ -459,16 +487,13 @@ static const char *status_text(bool searching) {
     bool i_won = player_color == PIECE_RED ? red_won : !red_won;
     return i_won ? "You win" : "AI wins";
   }
-  if (searching && game.turn == player_color) {
-    return "Hint...";
-  }
   if (searching || game.turn != player_color) {
     return "AI thinking";
   }
   return "Your turn";
 }
 
-static void draw_bottom_bar(int w, int h, bool searching, int *action) {
+static void draw_bottom_bar(int w, int h, bool searching, bool input, int *action) {
   float top = (float)(h - BAR_H);
   DrawRectangle(0, (int)top, w, BAR_H, GetColor(0x3d2814ff));
   DrawLine(0, (int)top, w, (int)top, GetColor(0x2a1a0cff));
@@ -477,28 +502,78 @@ static void draw_bottom_bar(int w, int h, bool searching, int *action) {
   int tw = MeasureText(status, 18);
   DrawText(status, (w - tw) / 2, (int)top + 8, 18, GetColor(0xfff4dfff));
 
-  float bw = 78.0f;
-  float gap = 10.0f;
-  float total = bw * 3.0f + gap * 2.0f;
+  float bw = 104.0f;
+  float gap = 18.0f;
+  float total = bw * 2.0f + gap;
   float x = ((float)w - total) / 2.0f;
   float y = top + 36.0f;
-  Rectangle bnew = {x, y, bw, 30};
-  Rectangle bundo = {x + bw + gap, y, bw, 30};
-  Rectangle bhint = {x + 2.0f * (bw + gap), y, bw, 30};
+  Rectangle bnew = {x, y, bw, 32};
+  Rectangle bundo = {x + bw + gap, y, bw, 32};
   bool can_undo = !searching && history_len > 0;
-  bool can_hint = !searching && !game_over && game.turn == player_color;
-  if (ui_button(bnew, "New", true)) {
+  if (ui_button(bnew, "New", true, input)) {
     *action = 1;
   }
-  if (ui_button(bundo, "Undo", can_undo)) {
+  if (ui_button(bundo, "Undo", can_undo, input)) {
     *action = 2;
-  }
-  if (ui_button(bhint, "Hint", can_hint)) {
-    *action = 3;
   }
 }
 
-void gui_draw_board(float x0, float y0, float r, float gap, int screen_h) {
+static void draw_new_game_modal(int w, int h, bool input, int *action) {
+  DrawRectangle(0, 0, w, h, (Color){32, 18, 6, 150});
+
+  float pad = 18.0f;
+  float mw = 300.0f;
+  float mh = pad + 24.0f + 10.0f + 18.0f + 14.0f + 48.0f + 16.0f + 36.0f + pad;
+  if (mw > (float)w - 24.0f) {
+    mw = (float)w - 24.0f;
+  }
+  if (mh > (float)h - 24.0f) {
+    mh = (float)h - 24.0f;
+  }
+  Rectangle box = {((float)w - mw) / 2.0f, ((float)h - mh) / 2.0f, mw, mh};
+  DrawRectangleRounded(box, 0.08f, 8, GetColor(0xfff6e8ff));
+  DrawRectangleRoundedLinesEx(box, 0.08f, 8, 2.0f, GetColor(0x4b3110ff));
+
+  int title_size = 24;
+  const char *title = "New Game";
+  int title_w = MeasureText(title, title_size);
+  float y = box.y + pad;
+  DrawText(title, (int)(box.x + (mw - title_w) / 2.0f), (int)y, title_size, GetColor(0x3d2814ff));
+  y += title_size + 10.0f;
+
+  int sub_size = 18;
+  const char *sub = "Play as";
+  int sub_w = MeasureText(sub, sub_size);
+  DrawText(sub, (int)(box.x + (mw - sub_w) / 2.0f), (int)y, sub_size, GetColor(0x6b4423ff));
+  y += sub_size + 14.0f;
+
+  float gap = 12.0f;
+  float bw = (mw - pad * 2.0f - gap) / 2.0f;
+  Rectangle red_r = {box.x + pad, y, bw, 48.0f};
+  Rectangle green_r = {red_r.x + bw + gap, y, bw, 48.0f};
+  y += 48.0f + 16.0f;
+  Rectangle cancel_r = {box.x + pad, y, mw - pad * 2.0f, 36.0f};
+
+  if (color_button(red_r, "Red", GetColor(0xc62828ff), GetColor(0xe53935ff), GetColor(0xe50000ff),
+                   input)) {
+    *action = 3;
+  }
+  if (color_button(green_r, "Green", GetColor(0x2e7d32ff), GetColor(0x43a047ff),
+                   GetColor(0x35cc35ff), input)) {
+    *action = 4;
+  }
+  if (ui_button(cancel_r, "Cancel", true, input)) {
+    *action = 5;
+  }
+
+  Vector2 mouse = GetMousePosition();
+  if (input && *action == 0 && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) &&
+      !CheckCollisionPointRec(mouse, box)) {
+    *action = 5;
+  }
+}
+
+void gui_draw_board(float x0, float y0, float r, float gap, int screen_h, bool input) {
   Vector2 mouse = GetMousePosition();
   bool click_circle = false;
   float marker_size = r * (6.0f / 15.0f);
@@ -514,7 +589,7 @@ void gui_draw_board(float x0, float y0, float r, float gap, int screen_h) {
   foreach_circle(dx, dy, r, gap, p) {
     _p = player_color == PIECE_RED ? p : 80 - p;
     Vector2 center = {x0 + dx, y0 + dy};
-    if (mouse.y < (float)(screen_h - BAR_H) &&
+    if (input && mouse.y < (float)(screen_h - BAR_H) &&
         CheckCollisionPointCircle(mouse, center, r) &&
         IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
       handle_click(_p);
@@ -539,45 +614,113 @@ void gui_draw_board(float x0, float y0, float r, float gap, int screen_h) {
       DrawRectangleV((Vector2){x0 + dx - marker_half, y0 + dy - marker_half},
                      (Vector2){marker_size, marker_size}, ColorAlpha(WHITE, 0.7f));
     }
-    if (hint_move.src == _p || hint_move.dst == _p) {
-      DrawCircleLinesV((Vector2){x0 + dx, y0 + dy}, r + 2.0f, GetColor(0xfff6e8ff));
-    }
   }
 
   draw_turn_indicator(points, r, gap);
 
-  if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && !click_circle &&
+  if (input && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && !click_circle &&
       mouse.y < (float)(screen_h - BAR_H)) {
     selected = -1;
     selected_moves = 0;
   }
 }
 
-int main(int argc, char *argv[]) {
-  if (argc != 2) {
-    printf("Usage: %s [red|green]\n", argv[0]);
-    return 1;
+/* Draws one frame from the current window size. `input` is false while GLFW is
+ * inside its modal resize loop, so a drag cannot also press a button. */
+static int render_frame(bool input) {
+  if (frame_busy) {
+    return 0;
   }
-  if (strcmp(argv[1], "red") == 0) {
-    player_color = PIECE_RED;
-  } else if (strcmp(argv[1], "green") == 0) {
-    player_color = PIECE_GREEN;
+  frame_busy = true;
+
+  pthread_mutex_lock(&result_mu);
+  bool searching = search_inflight;
+  pthread_mutex_unlock(&result_mu);
+
+  BeginDrawing();
+  ClearBackground(GetColor(0xe8b061ff));
+
+  int w = GetScreenWidth();
+  int h = GetScreenHeight();
+  if (w < 1) {
+    w = 1;
+  }
+  if (h < 1) {
+    h = 1;
+  }
+  float area_h = (float)(h - BAR_H);
+  if (area_h < 1.0f) {
+    area_h = 1.0f;
+  }
+  float sx = (float)w / (float)SCREEN_WIDTH;
+  float sy = area_h / (float)(SCREEN_HEIGHT - BAR_H);
+  float scale = sx < sy ? sx : sy;
+  if (scale < MIN_SCALE) {
+    scale = MIN_SCALE;
+  }
+  float x0 = (float)w * 0.5f;
+  float y0 = area_h * 0.5f;
+  bool board_input = input && !modal_open;
+  gui_draw_board(x0, y0, 15.0f * scale, 5.0f * scale, h, board_input);
+
+  int action = 0;
+  draw_bottom_bar(w, h, searching, board_input, &action);
+  if (modal_open) {
+    action = 0;
+    draw_new_game_modal(w, h, input, &action);
+  }
+
+  if (input) {
+    EndDrawing();
   } else {
-    printf("Usage: %s [red|green]\n", argv[0]);
-    return 1;
+    /* Already inside GLFW's event loop. Polling here would nest that loop,
+     * and EndDrawing would also wait out the frame budget mid-drag. */
+    rlDrawRenderBatchActive();
+    SwapScreenBuffer();
   }
+  frame_busy = false;
+  return action;
+}
+
+/* macOS and Windows run a modal loop while the pointer drags a window edge, so
+ * the main loop does not draw. Cocoa/Win32 then scale the previous framebuffer
+ * to the new size until the button is released. GLFW calls this refresh hook
+ * on each live-resize step, after raylib's size callback has updated the
+ * viewport. Redrawing here swaps a frame that already matches the new size. */
+static void on_window_refresh(GLFWwindow *window) {
+  (void)window;
+  if (frame_busy || !IsWindowReady()) {
+    return;
+  }
+  poll_search();
+  render_frame(false);
+}
+
+static void install_live_resize(void) {
+  if (glfwSetWindowRefreshCallback == NULL) {
+    return;
+  }
+  GLFWwindow *window = GetWindowHandle();
+  if (window == NULL) {
+    return;
+  }
+  glfwSetWindowRefreshCallback(window, on_window_refresh);
+}
+
+int main(int argc, char **argv) {
+  (void)argc;
+  (void)argv;
+  player_color = PIECE_RED;
 
   init_zobrist();
   reset_position();
-  if (player_color == PIECE_GREEN) {
-    ai_needed = true;
-  }
 
   SetTraceLogLevel(LOG_NONE);
   SetConfigFlags(FLAG_MSAA_4X_HINT | FLAG_WINDOW_HIGHDPI | FLAG_WINDOW_RESIZABLE);
   InitWindow(SCREEN_WIDTH, SCREEN_HEIGHT, "Chinese Checkers");
   SetWindowMinSize(MIN_SCREEN_WIDTH, MIN_SCREEN_HEIGHT);
   SetTargetFPS(60);
+  install_live_resize();
 
   const char *shot = getenv("CHECKERS_SCREENSHOT");
   int frames = 0;
@@ -585,48 +728,28 @@ int main(int argc, char *argv[]) {
   while (!WindowShouldClose()) {
     poll_search();
 
-    pthread_mutex_lock(&result_mu);
-    bool searching = search_inflight;
-    pthread_mutex_unlock(&result_mu);
-
     int key = GetKeyPressed();
-    if (key == KEY_N) {
-      request_new_game();
+    if (modal_open) {
+      if (key == KEY_ESCAPE) {
+        modal_open = false;
+      }
+    } else if (key == KEY_N) {
+      modal_open = true;
     } else if (key == KEY_R || key == KEY_Z) {
       undo_turn();
-    } else if (key == KEY_H && !searching && !game_over && game.turn == player_color) {
-      start_search(JOB_HINT);
     }
 
-    BeginDrawing();
-    ClearBackground(GetColor(0xe8b061ff));
-
-    int w = GetScreenWidth();
-    int h = GetScreenHeight();
-    float area_h = (float)(h - BAR_H);
-    if (area_h < 1.0f) {
-      area_h = 1.0f;
-    }
-    float sx = (float)w / (float)SCREEN_WIDTH;
-    float sy = area_h / (float)(SCREEN_HEIGHT - BAR_H);
-    float scale = sx < sy ? sx : sy;
-    if (scale < MIN_SCALE) {
-      scale = MIN_SCALE;
-    }
-    float x0 = (float)w * 0.5f;
-    float y0 = area_h * 0.5f;
-    gui_draw_board(x0, y0, 15.0f * scale, 5.0f * scale, h);
-
-    int action = 0;
-    draw_bottom_bar(w, h, searching, &action);
-    EndDrawing();
-
+    int action = render_frame(true);
     if (action == 1) {
-      request_new_game();
+      modal_open = true;
     } else if (action == 2) {
       undo_turn();
     } else if (action == 3) {
-      start_search(JOB_HINT);
+      choose_color(PIECE_RED);
+    } else if (action == 4) {
+      choose_color(PIECE_GREEN);
+    } else if (action == 5) {
+      modal_open = false;
     }
 
     frames++;

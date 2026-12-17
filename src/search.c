@@ -1,6 +1,7 @@
 #include "search.h"
 
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -74,6 +75,8 @@ struct worker {
   int id;
   int diversity;
   uint64_t pending;
+  bool verbose;
+  int64_t log_t0;
 };
 
 struct id_result {
@@ -1000,6 +1003,10 @@ static void prepare_worker(struct worker *w, const struct search_limits_t *limit
     w->ctx.max_nodes = limits->max_nodes;
     w->ctx.cancel = limits->cancel;
     load_hist_ctx(&w->ctx, limits->history, limits->history_len);
+    w->verbose = limits->verbose;
+    if (w->verbose) {
+      w->log_t0 = now_ms();
+    }
   }
   clear_killer_moves();
 }
@@ -1021,6 +1028,83 @@ static bool most_forward(struct game_t *game, struct move_t *out) {
     }
   }
   return game_is_move_valid(game, out);
+}
+
+static const char *side_name(enum color_t color) {
+  return color == PIECE_RED ? "Red" : "Green";
+}
+
+static uint64_t logged_nodes(struct worker *w) {
+  if (w->shared == NULL) {
+    return w->ctx.nodes;
+  }
+  flush_nodes(w);
+  return atomic_load_explicit(&w->shared->nodes, memory_order_relaxed);
+}
+
+static void format_pv(const struct game_t *root, struct move_t first, int max_ply, char *buf,
+                       size_t cap) {
+  buf[0] = '\0';
+  if (cap == 0 || first.src < 0) {
+    return;
+  }
+  if (max_ply < 1) {
+    max_ply = 1;
+  }
+  if (max_ply > 12) {
+    max_ply = 12;
+  }
+  struct game_t cursor = *root;
+  struct move_t move = first;
+  size_t used = 0;
+  for (int ply = 0; ply < max_ply; ply++) {
+    if (!game_is_move_valid(&cursor, &move)) {
+      break;
+    }
+    int wrote = snprintf(buf + used, cap - used, "%s%02d->%02d", used ? " " : "", move.src, move.dst);
+    if (wrote < 0 || (size_t)wrote >= cap - used) {
+      break;
+    }
+    used += (size_t)wrote;
+    game_apply_move(&cursor, &move);
+    struct hash_entry_t entry;
+    if (!tt_read(cursor.hash, &entry) || entry.best.src < 0) {
+      break;
+    }
+    move = entry.best;
+  }
+}
+
+/* One line per finished iterative-deepening depth. Called only from the main
+ * search thread (worker id 0) and only when limits->verbose is set, so helper
+ * threads never interleave output and a quiet search does none of this work. */
+static void log_iteration(struct worker *w, struct game_t *game, int depth, int score,
+                          struct move_t move) {
+  int before = evaluate(game);
+  int after_stm = before;
+  if (game_is_move_valid(game, &move)) {
+    struct game_t next = *game;
+    game_apply_move(&next, &move);
+    after_stm = -evaluate(&next);
+  }
+  int rg_before = game->turn == PIECE_RED ? before : -before;
+  int rg_after = game->turn == PIECE_RED ? after_stm : -after_stm;
+  char pv[160];
+  format_pv(game, move, depth, pv, sizeof(pv));
+  if (pv[0] == '\0') {
+    snprintf(pv, sizeof(pv), "%02d->%02d", move.src, move.dst);
+  }
+  uint64_t nodes = logged_nodes(w);
+  int64_t dt = now_ms() - w->log_t0;
+  if (dt < 1) {
+    dt = 1;
+  }
+  double nps = (double)nodes * 1000.0 / (double)dt;
+  printf("depth %2d  search %7d  eval %7d -> %7d (stm %s, Red-Green %+d -> %+d)  "
+         "move %02d->%02d  pv %s  nodes %10llu  time %5lld ms  nps %8.0f\n",
+         depth, score, before, after_stm, side_name(game->turn), rg_before, rg_after, move.src,
+         move.dst, pv, (unsigned long long)nodes, (long long)dt, nps);
+  fflush(stdout);
 }
 
 static void publish_result(struct worker *w, int depth, int score, struct move_t move) {
@@ -1182,6 +1266,9 @@ static void id_loop(struct worker *w, struct game_t *game, int max_depth, struct
       if (w->shared != NULL && w->id == 0) {
         note_completed_depth(w->shared, depth);
         atomic_store_explicit(&w->shared->last_score, score, memory_order_relaxed);
+      }
+      if (w->verbose && w->id == 0 && legal) {
+        log_iteration(w, game, depth, score, iter);
       }
       if (score >= SCORE_WIN - MAX_PLY || score <= -(SCORE_WIN - MAX_PLY)) {
         if (w->shared != NULL) {

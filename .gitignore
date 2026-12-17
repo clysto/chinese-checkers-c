@@ -1,4 +1,7 @@
 /.vscode
 /build
+/build-*/
 /external
 .DS_Store
+*.bin
+*.bin.part*

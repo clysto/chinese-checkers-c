@@ -365,68 +365,11 @@ void game_undo_null_move(struct game_t *game) {
   game->hash ^= _zobrist_color;
 }
 
-void game_str(struct game_t *game, char *str) {
-  int p = 0;
-  for (int i = 0; i < 81; i++) {
-    if ((game->board.red >> i) & 1) {
-      str[p++] = '1';
-    } else if ((game->board.green >> i) & 1) {
-      str[p++] = '2';
-    } else {
-      str[p++] = '0';
-    }
-    if (i % 9 == 8 && i != 80) {
-      str[p++] = '/';
-    }
-  }
-  str[p++] = ' ';
-  str[p++] = game->turn == PIECE_RED ? 'r' : 'g';
-  p += sprintf(&str[p], " %d", game->round);
-  str[p++] = '\0';
-}
-
 void init_game(struct game_t *game) {
   game->board.red = INITIAL_RED;
   game->board.green = INITIAL_GREEN;
   game->turn = PIECE_RED;
   game->round = 1;
-  game_hash(game);
-}
-
-void load_game(struct game_t *game, char *state) {
-  game->board.red = 0;
-  game->board.green = 0;
-  game->turn = PIECE_RED;
-  game->round = 0;
-  game->hash = 0;
-  char round[16];
-  int round_len = 0;
-  int p = 0;
-  int index = 0;
-  while (state[p] != '\0') {
-    if (index < 81) {
-      if (state[p] == '1') {
-        game->board.red |= MASK_AT(index);
-        index++;
-      } else if (state[p] == '2') {
-        game->board.green |= MASK_AT(index);
-        index++;
-      } else if (state[p] == '0') {
-        index++;
-      }
-    } else {
-      if (state[p] == 'r') {
-        game->turn = PIECE_RED;
-      } else if (state[p] == 'g') {
-        game->turn = PIECE_GREEN;
-      } else if (state[p] >= '0' && state[p] <= '9' && round_len < 15) {
-        round[round_len++] = state[p];
-      }
-    }
-    p++;
-  }
-  round[round_len] = '\0';
-  game->round = atoi(round);
   game_hash(game);
 }
 

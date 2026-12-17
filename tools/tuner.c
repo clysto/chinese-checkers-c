@@ -8,8 +8,8 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "checkers.h"
-#include "search.h"
+#include "../src/checkers.h"
+#include "../src/search.h"
 
 #define SAMPLE_CAP 32
 #define GEN_PLIES 180

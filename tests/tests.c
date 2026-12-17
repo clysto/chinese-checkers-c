@@ -5,9 +5,9 @@
 #include <string.h>
 #include <time.h>
 
-#include "baseline.h"
-#include "checkers.h"
-#include "search.h"
+#include "../tools/baseline.h"
+#include "../src/checkers.h"
+#include "../src/search.h"
 
 static int failures = 0;
 

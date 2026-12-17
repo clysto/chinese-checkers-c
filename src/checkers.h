@@ -59,8 +59,6 @@ int gen_moves(const struct board_t *board, uint128_t from, struct move_t *moves,
 
 void draw_board(struct board_t *board);
 
-void game_str(struct game_t *game, char *str);
-
 void game_apply_move(struct game_t *game, struct move_t *move);
 
 void game_undo_move(struct game_t *game, struct move_t *move);
@@ -97,8 +95,6 @@ int cc_sym_id(int square);
 
 /* 0: one shared lockless cache. 1: a private cache per thread. */
 void game_set_local_eval_cache(int enabled);
-
-void load_game(struct game_t *game, char *state);
 
 void init_game(struct game_t *game);
 

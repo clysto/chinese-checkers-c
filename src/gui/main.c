@@ -55,12 +55,18 @@ bool game_over = false;
 struct played_t {
   struct move_t move;
   enum color_t side;
+  /* Search score from the AI's point of view after this move, or none yet. */
+  bool has_score;
+  int ai_score;
 };
 
 static struct played_t history[HIST_CAP];
 static int history_len = 0;
 static uint64_t pos_hist[HIST_CAP];
 static int pos_hist_len = 0;
+/* Last completed AI search. Cleared until the first one finishes, and by New. */
+static bool hud_has_score = false;
+static int hud_ai_score = 0;
 
 static pthread_mutex_t result_mu = PTHREAD_MUTEX_INITIALIZER;
 static struct move_t result_move = {-1, -1};
@@ -100,10 +106,25 @@ static inline void rotate60(float *x, float *y) {
       y -= 8 * (2 * radius + gap) * SQRT3 / 2, p < 81;                         \
        p++)
 
+static void clear_hud_score(void) {
+  hud_has_score = false;
+  hud_ai_score = 0;
+}
+
+static void restore_hud_score(void) {
+  if (history_len <= 0) {
+    clear_hud_score();
+    return;
+  }
+  hud_has_score = history[history_len - 1].has_score;
+  hud_ai_score = history[history_len - 1].ai_score;
+}
+
 static void reset_position(void) {
   init_game(&game);
   history_len = 0;
   pos_hist_len = 0;
+  clear_hud_score();
   selected = -1;
   selected_moves = 0;
   ai_last_move = (struct move_t){-1, -1};
@@ -247,6 +268,8 @@ static void push_history_and_apply(struct move_t move) {
   if (history_len < HIST_CAP) {
     history[history_len].move = move;
     history[history_len].side = game.turn;
+    history[history_len].has_score = hud_has_score;
+    history[history_len].ai_score = hud_ai_score;
     history_len++;
   }
   game_apply_move(&game, &move);
@@ -278,6 +301,7 @@ static void undo_turn(void) {
   ai_last_move = (struct move_t){-1, -1};
   selected = -1;
   selected_moves = 0;
+  restore_hud_score();
   game_over = is_game_over(&game);
   if (!game_over && game.turn != player_color) {
     ai_needed = true;
@@ -314,6 +338,10 @@ static void poll_search(void) {
 
   if (ready && gen == search_generation && game.turn != player_color && !game_over &&
       game_is_move_valid(&game, &move)) {
+    /* info.score is from the side to move, which is the AI. Record it before
+     * the history entry so Undo can put this exact value back. */
+    hud_has_score = true;
+    hud_ai_score = info.score;
     push_history_and_apply(move);
     ai_last_move = move;
     selected = -1;
@@ -522,23 +550,57 @@ static bool color_button(Rectangle r, const char *label, Color fill, Color hot, 
   return input && over && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
 }
 
-static void draw_score_hud(float scale) {
-  int red_score = 0;
-  int green_score = 0;
-  cc_eval_side_scores(&game, &red_score, &green_score);
+/* Mate scores sit within MAX_PLY * 4 of +/-SCORE_WIN, matching search.c. */
+static bool hud_mate_score(int score) {
+  int bound = SCORE_WIN - MAX_PLY * 4;
+  return score >= bound || score <= -bound;
+}
 
-  int ai_score;
-  int you_score;
+/* SCORE_NAN is INT_MIN; negating it is undefined. */
+static int flip_score(int score) {
+  if (score == SCORE_NAN) {
+    return SCORE_NAN;
+  }
+  return -score;
+}
+
+static void format_hud_score(char *dst, size_t cap, const char *who, int score) {
+  if (score == SCORE_NAN) {
+    snprintf(dst, cap, "%s: --", who);
+    return;
+  }
+  if (hud_mate_score(score)) {
+    if (score > 0) {
+      int plies = SCORE_WIN - score;
+      if (plies <= 0) {
+        snprintf(dst, cap, "%s: Win", who);
+      } else {
+        snprintf(dst, cap, "%s: M%d", who, plies);
+      }
+    } else {
+      int plies = SCORE_WIN + score;
+      if (plies <= 0) {
+        snprintf(dst, cap, "%s: Lose", who);
+      } else {
+        snprintf(dst, cap, "%s: -M%d", who, plies);
+      }
+    }
+    return;
+  }
+  if (score == 0) {
+    snprintf(dst, cap, "%s: 0", who);
+    return;
+  }
+  snprintf(dst, cap, "%s: %+d", who, score);
+}
+
+static void draw_score_hud(float scale) {
   unsigned int ai_rgb;
   unsigned int you_rgb;
   if (player_color == PIECE_RED) {
-    you_score = red_score;
-    ai_score = green_score;
     you_rgb = 0xe50000ff;
     ai_rgb = 0x35cc35ff;
   } else {
-    you_score = green_score;
-    ai_score = red_score;
     you_rgb = 0x35cc35ff;
     ai_rgb = 0xe50000ff;
   }
@@ -572,8 +634,13 @@ static void draw_score_hud(float scale) {
 
   char ai_line[48];
   char you_line[48];
-  snprintf(ai_line, sizeof(ai_line), "AI: %+d", ai_score);
-  snprintf(you_line, sizeof(you_line), "You: %+d", you_score);
+  if (!hud_has_score) {
+    snprintf(ai_line, sizeof(ai_line), "AI: --");
+    snprintf(you_line, sizeof(you_line), "You: --");
+  } else {
+    format_hud_score(ai_line, sizeof(ai_line), "AI", hud_ai_score);
+    format_hud_score(you_line, sizeof(you_line), "You", flip_score(hud_ai_score));
+  }
 
   float cy0 = pad + (float)font * 0.45f;
   float cy1 = pad + line + (float)font * 0.45f;

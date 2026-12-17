@@ -1,8 +1,9 @@
 #ifndef _SEARCH_H
 #define _SEARCH_H
 
-#include <time.h>
+#include <stdatomic.h>
 #include <stdbool.h>
+#include <stdint.h>
 
 #include "checkers.h"
 
@@ -12,30 +13,66 @@ struct search_result_t {
 };
 
 enum hash_flag_t {
-  HASH_EXACT,
-  HASH_ALPHA,
-  HASH_BETA,
+  HASH_EMPTY = 0,
+  HASH_EXACT = 1,
+  HASH_ALPHA = 2,
+  HASH_BETA = 3,
 };
 
 struct hash_entry_t {
-  uint64_t hash;
+  uint64_t key;
   int value;
   int depth;
-  enum hash_flag_t flag;
+  int flag;
+  int generation;
   struct move_t best;
 };
 
+struct search_limits_t {
+  /* >0: wall-clock budget in ms. 0: no time limit. <0: already expired. */
+  int time_ms;
+  int max_depth;
+  uint64_t max_nodes;
+  /* Position hashes from earlier in the game, not including the current one. */
+  const uint64_t *history;
+  int history_len;
+  atomic_bool *cancel;
+};
+
+struct search_info_t {
+  int score;
+  int depth;
+  int seldepth;
+  uint64_t nodes;
+  bool timed_out;
+  bool partial;
+};
+
+int think(struct game_t *game, struct move_t *best_move,
+          const struct search_limits_t *limits, struct search_info_t *info);
 
 int alpha_beta_search(struct game_t *game, int depth, int alpha, int beta,
-                      struct move_t *best_move, clock_t stop_time);
+                      struct move_t *best_move, int time_ms);
 
 void record_hash(uint64_t hash, int value, int depth, enum hash_flag_t flag,
-                 struct move_t *best);
+                 int ply, const struct move_t *best);
 
-struct hash_entry_t *probe_hash(uint64_t hash, int depth, int alpha, int beta);
+struct hash_entry_t *probe_hash(uint64_t hash);
 
-void clear_hash_table();
+bool tt_is_cutoff(const struct hash_entry_t *entry, int depth, int alpha,
+                  int beta, int ply, int *out_value);
 
-void clear_killer_moves();
+void clear_hash_table(void);
+
+void tt_new_search(void);
+
+void clear_killer_moves(void);
+
+void search_reset_heuristics(void);
+
+/* special: TT or killer. own_in_goal: how many of the mover's marbles sit in
+ * the target triangle. Returns true when the move should be skipped. */
+bool search_prune_backward(enum color_t color, int src, int dst, bool special,
+                           int own_in_goal);
 
 #endif  // _SEARCH_H

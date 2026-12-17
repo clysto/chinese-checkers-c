@@ -1,7 +1,7 @@
 #ifndef _BASELINE_H
 #define _BASELINE_H
 
-#include "search.h"
+#include "../src/search.h"
 
 /* Original evaluation and search heuristics, kept for self-play comparison.
  * Move generation is shared; search shape matches the pre-upgrade engine:

@@ -4,8 +4,8 @@
 #include <time.h>
 
 #include "baseline.h"
-#include "checkers.h"
-#include "search.h"
+#include "../src/checkers.h"
+#include "../src/search.h"
 
 static int64_t now_ms(void) {
   struct timespec ts;

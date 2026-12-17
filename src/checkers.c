@@ -468,6 +468,141 @@ void draw_board(struct board_t *board) {
   }
 }
 
+const int EVAL_W_MG[EVAL_FEATURE_COUNT] = {EVAL_W_MG_LIST};
+const int EVAL_W_EG[EVAL_FEATURE_COUNT] = {EVAL_W_EG_LIST};
+const int EVAL_W_MG_INIT[EVAL_FEATURE_COUNT] = {EVAL_W_MG_INIT_LIST};
+const int EVAL_W_EG_INIT[EVAL_FEATURE_COUNT] = {EVAL_W_EG_INIT_LIST};
+
+/* Tapered eval. Piece-square weights stay on the classic 3 * SCORE_TABLE
+ * prior: letting Texel move all 90 of them lowered held-out loss and then
+ * lost full games. The tuned terms are the tapered scalars (mobility, the
+ * two lagging marbles, goal and home occupancy, friendly contacts, total
+ * progress, and side to move). Phase is total steps traveled, 0 at the
+ * start and EVAL_PHASE_MAX once both sides are deep in the ending.
+ * (r, c) and (c, r) share one piece-square id, enumerated with r <= c. */
+static const int8_t SYM_ID[81] = {
+    0,  1,  2,  3,  4,  5,  6,  7,  8,  1,  9,  10, 11, 12, 13, 14, 15, 16, 2,  10, 17,
+    18, 19, 20, 21, 22, 23, 3,  11, 18, 24, 25, 26, 27, 28, 29, 4,  12, 19, 25, 30, 31,
+    32, 33, 34, 5,  13, 20, 26, 31, 35, 36, 37, 38, 6,  14, 21, 27, 32, 36, 39, 40, 41,
+    7,  15, 22, 28, 33, 37, 40, 42, 43, 8,  16, 23, 29, 34, 38, 41, 43, 44,
+};
+
+int cc_sym_id(int square) {
+  if (square < 0 || square >= 81) {
+    return -1;
+  }
+  return SYM_ID[square];
+}
+
+void cc_eval_features(const struct board_t *board, enum color_t color,
+                      int feat[EVAL_FEATURE_COUNT], int *progress) {
+  init_geometry();
+  for (int i = 0; i < EVAL_FEATURE_COUNT; i++) {
+    feat[i] = 0;
+  }
+  uint128_t mine = color == PIECE_RED ? board->red : board->green;
+  uint128_t home = color == PIECE_RED ? INITIAL_RED : INITIAL_GREEN;
+  uint128_t goal = goal_masks[color];
+  int prog = 0;
+  int lag1 = -1;
+  int lag2 = -1;
+  int conn = 0;
+  uint128_t pcs = mine;
+  while (pcs) {
+    int p = pop_lsb(&pcs);
+    if (p < 0 || p >= 81) {
+      continue;
+    }
+    int oriented = color == PIECE_RED ? 80 - p : p;
+    feat[SYM_ID[oriented]]++;
+    prog += color == PIECE_GREEN ? BOARD_DISTANCES[p] : 16 - BOARD_DISTANCES[p];
+    int dist = dist_goal[color][p];
+    if (dist > lag1) {
+      lag2 = lag1;
+      lag1 = dist;
+    } else if (dist > lag2) {
+      lag2 = dist;
+    }
+    conn += popcount_u128(ADJ_POSITIONS[p] & mine);
+  }
+  if (lag1 < 0) {
+    lag1 = 0;
+  }
+  if (lag2 < 0) {
+    lag2 = lag1;
+  }
+  feat[EVAL_FT_LAG1] = lag1;
+  feat[EVAL_FT_LAG2] = lag2;
+  feat[EVAL_FT_GOAL] = popcount_u128(mine & goal);
+  feat[EVAL_FT_HOME] = popcount_u128(mine & home);
+  feat[EVAL_FT_CONN] = conn >> 1;
+  feat[EVAL_FT_PROG] = prog;
+
+  struct move_t buf[MAX_MOVES];
+  int moves_n = gen_moves(board, mine, buf, MAX_MOVES);
+  int forwards = 0;
+  int advance = 0;
+  for (int i = 0; i < moves_n; i++) {
+    int delta = forward_distance(color, buf[i].src, buf[i].dst);
+    if (delta > 0) {
+      forwards++;
+      advance += delta;
+    }
+  }
+  feat[EVAL_FT_MOBILITY] = forwards;
+  feat[EVAL_FT_ADVANCE] = advance;
+  if (progress != NULL) {
+    *progress = prog;
+  }
+}
+
+void cc_eval_diff(const struct game_t *game, int diff[EVAL_FEATURE_COUNT], int *phase) {
+  int red[EVAL_FEATURE_COUNT];
+  int green[EVAL_FEATURE_COUNT];
+  int red_prog = 0;
+  int green_prog = 0;
+  cc_eval_features(&game->board, PIECE_RED, red, &red_prog);
+  cc_eval_features(&game->board, PIECE_GREEN, green, &green_prog);
+  for (int i = 0; i < EVAL_FEATURE_COUNT; i++) {
+    diff[i] = red[i] - green[i];
+  }
+  diff[EVAL_FT_TEMPO] = game->turn == PIECE_RED ? 1 : -1;
+  int ph = red_prog + green_prog - 40;
+  if (ph < 0) {
+    ph = 0;
+  }
+  if (ph > EVAL_PHASE_MAX) {
+    ph = EVAL_PHASE_MAX;
+  }
+  if (phase != NULL) {
+    *phase = ph;
+  }
+}
+
+int cc_eval_combine(const int diff[EVAL_FEATURE_COUNT], int phase, const int *mg,
+                    const int *eg) {
+  if (mg == NULL) {
+    mg = EVAL_W_MG;
+  }
+  if (eg == NULL) {
+    eg = EVAL_W_EG;
+  }
+  if (phase < 0) {
+    phase = 0;
+  }
+  if (phase > EVAL_PHASE_MAX) {
+    phase = EVAL_PHASE_MAX;
+  }
+  int64_t mg_acc = 0;
+  int64_t eg_acc = 0;
+  for (int i = 0; i < EVAL_FEATURE_COUNT; i++) {
+    mg_acc += (int64_t)diff[i] * (int64_t)mg[i];
+    eg_acc += (int64_t)diff[i] * (int64_t)eg[i];
+  }
+  int64_t mixed = mg_acc * (int64_t)(EVAL_PHASE_MAX - phase) + eg_acc * (int64_t)phase;
+  return (int)(mixed / (int64_t)EVAL_PHASE_MAX);
+}
+
 static int eval_side(const struct game_t *game, enum color_t color) {
   uint128_t mine = color == PIECE_RED ? game->board.red : game->board.green;
   int table = 0;
@@ -513,34 +648,61 @@ void game_set_local_eval_cache(int enabled) {
   atomic_store_explicit(&eval_use_local, enabled ? 1 : 0, memory_order_relaxed);
 }
 
-static int compute_evaluate(struct game_t *game) {
-  if (game->board.red == INITIAL_GREEN) {
-    return game->turn == PIECE_RED ? SCORE_WIN : -SCORE_WIN;
-  }
-  if (game->board.green == INITIAL_RED) {
-    return game->turn == PIECE_GREEN ? SCORE_WIN : -SCORE_WIN;
-  }
-  int red = eval_side(game, PIECE_RED);
-  int green = eval_side(game, PIECE_GREEN);
-  int diff = (game->turn == PIECE_RED) ? (red - green) : (green - red);
+static int clamp_eval(int diff) {
   if (diff > 20000) {
-    diff = 20000;
+    return 20000;
   }
   if (diff < -20000) {
-    diff = -20000;
+    return -20000;
   }
   return diff;
 }
 
-int game_evaluate(struct game_t *game) {
+static int terminal_eval(const struct game_t *game, int *out) {
+  if (game->board.red == INITIAL_GREEN) {
+    *out = game->turn == PIECE_RED ? SCORE_WIN : -SCORE_WIN;
+    return 1;
+  }
+  if (game->board.green == INITIAL_RED) {
+    *out = game->turn == PIECE_GREEN ? SCORE_WIN : -SCORE_WIN;
+    return 1;
+  }
+  return 0;
+}
+
+static int compute_classic(struct game_t *game) {
+  int terminal = 0;
+  if (terminal_eval(game, &terminal)) {
+    return terminal;
+  }
+  int red = eval_side(game, PIECE_RED);
+  int green = eval_side(game, PIECE_GREEN);
+  int diff = (game->turn == PIECE_RED) ? (red - green) : (green - red);
+  return clamp_eval(diff);
+}
+
+static int compute_tuned(struct game_t *game) {
+  int terminal = 0;
+  if (terminal_eval(game, &terminal)) {
+    return terminal;
+  }
+  int diff[EVAL_FEATURE_COUNT];
+  int phase = 0;
+  cc_eval_diff(game, diff, &phase);
+  int red_rel = cc_eval_combine(diff, phase, EVAL_W_MG, EVAL_W_EG);
+  int stm = game->turn == PIECE_RED ? red_rel : -red_rel;
+  return clamp_eval(stm);
+}
+
+static int eval_cached(struct game_t *game, int (*fn)(struct game_t *), uint64_t tag) {
   init_geometry();
-  uint64_t key = game->hash;
+  uint64_t key = game->hash ^ tag;
   if (atomic_load_explicit(&eval_use_local, memory_order_relaxed)) {
     uint64_t *local_key = &local_eval_key[key & EVAL_CACHE_MASK];
     if (local_eval_used[key & EVAL_CACHE_MASK] && *local_key == key) {
       return local_eval_value[key & EVAL_CACHE_MASK];
     }
-    int value = compute_evaluate(game);
+    int value = fn(game);
     local_eval_key[key & EVAL_CACHE_MASK] = key;
     local_eval_value[key & EVAL_CACHE_MASK] = value;
     local_eval_used[key & EVAL_CACHE_MASK] = 1;
@@ -553,12 +715,20 @@ int game_evaluate(struct game_t *game) {
   if (k1 == k2 && (k1 ^ data) == key && (data & EVAL_CACHE_VALID) != 0) {
     return (int)(int32_t)(uint32_t)data;
   }
-  int value = compute_evaluate(game);
+  int value = fn(game);
   uint64_t stored = EVAL_CACHE_VALID | (uint32_t)value;
   atomic_store_explicit(&slot->key, 0, memory_order_relaxed);
   atomic_store_explicit(&slot->data, stored, memory_order_relaxed);
   atomic_store_explicit(&slot->key, key ^ stored, memory_order_release);
   return value;
+}
+
+int classic_evaluate(struct game_t *game) {
+  return eval_cached(game, compute_classic, 0xC1A551C0A11ULL);
+}
+
+int game_evaluate(struct game_t *game) {
+  return eval_cached(game, compute_tuned, 0x7E3A11C0A11ULL);
 }
 
 bool is_game_over(struct game_t *game) {

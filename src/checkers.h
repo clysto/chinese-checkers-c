@@ -5,6 +5,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "eval_weights.h"
+
 #define uint128_t unsigned __int128
 
 #define BOARD_MASK (((uint128_t)0x1ffff << 64) | 0xffffffffffffffff)
@@ -68,6 +70,24 @@ void game_apply_null_move(struct game_t *game);
 void game_undo_null_move(struct game_t *game);
 
 int game_evaluate(struct game_t *game);
+
+/* Classic 3 * SCORE_TABLE + forward-move count. Same cache protocol as
+ * game_evaluate, with a different key tag so the two evals can alternate. */
+int classic_evaluate(struct game_t *game);
+
+/* Per-side feature vector. progress is the sum of steps traveled from home.
+ * feat[EVAL_FT_TEMPO] is left 0; cc_eval_diff writes the side-to-move sign. */
+void cc_eval_features(const struct board_t *board, enum color_t color,
+                      int feat[EVAL_FEATURE_COUNT], int *progress);
+
+/* Red-minus-green features and the shared game phase in 0..EVAL_PHASE_MAX. */
+void cc_eval_diff(const struct game_t *game, int diff[EVAL_FEATURE_COUNT], int *phase);
+
+/* Red-relative tapered score. NULL weight pointers use the tuned tables. */
+int cc_eval_combine(const int diff[EVAL_FEATURE_COUNT], int phase, const int *mg,
+                    const int *eg);
+
+int cc_sym_id(int square);
 
 /* 0: one shared lockless cache. 1: a private cache per thread. */
 void game_set_local_eval_cache(int enabled);

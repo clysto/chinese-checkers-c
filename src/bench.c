@@ -262,7 +262,7 @@ static void scale_one(const char *position, struct game_t *start, int threads, i
   double nps = (double)info.nodes * 1000.0 / (double)dt;
   *nodes_out = info.nodes;
   *nps_out = nps;
-  printf("  %-8s %7d  depth %2d  score %7d  move %02d->%02d  nodes %12llu  time %5lld ms  nps %10.0f\n",
+  printf("  %-16s %7d  depth %2d  score %7d  move %02d->%02d  nodes %12llu  time %5lld ms  nps %10.0f\n",
          position, threads, info.depth, score, best.src, best.dst, (unsigned long long)info.nodes,
          (long long)dt, nps);
   fflush(stdout);
@@ -545,7 +545,7 @@ static int think_side(struct side_spec *side, struct game_t *game, struct move_t
     return baseline_think(game, best, &lim, info);
   }
   if (side->kind == ENG_OLD_EVAL) {
-    search_set_evaluator(baseline_evaluate);
+    search_set_evaluator(classic_evaluate);
   } else {
     search_set_evaluator(NULL);
   }
@@ -674,7 +674,7 @@ static void run_ablate(int argc, char **argv) {
   const char *which = argc > 2 ? argv[2] : "threads";
   int games = argc > 3 ? atoi(argv[3]) : 20;
   int budget = argc > 4 ? atoi(argv[4]) : 200;
-  int plies = argc > 5 ? atoi(argv[5]) : 150;
+  int plies = argc > 5 ? atoi(argv[5]) : 160;
   if (games < 2) {
     games = 2;
   }
@@ -682,7 +682,7 @@ static void run_ablate(int argc, char **argv) {
     budget = 200;
   }
   if (plies < 40) {
-    plies = 150;
+    plies = 160;
   }
   printf("Full-game ablation\n");
   printf("Reproduce: ./checkers_bench ablate %s %d %d %d\n", which, games, budget, plies);
@@ -690,14 +690,18 @@ static void run_ablate(int argc, char **argv) {
     run_match("Ablation 1: 4-thread vs 1-thread, equal wall time",
               spec_new("4-thread", 4, budget, 0), spec_new("1-thread", 1, budget, 0), games, plies);
   } else if (strcmp(which, "eval-time") == 0) {
-    run_match("Ablation 2: new eval vs old eval, 1 thread, equal wall time",
-              spec_new("new-eval", 1, budget, 0),
-              spec_kind(ENG_OLD_EVAL, "old-eval", 1, budget, 0), games, plies);
+    run_match("Equal-time ablation: tuned eval vs classic eval, 1 thread",
+              spec_new("tuned", 1, budget, 0),
+              spec_kind(ENG_OLD_EVAL, "classic", 1, budget, 0), games, plies);
+  } else if (strcmp(which, "eval-time4") == 0) {
+    run_match("Equal-time ablation: tuned eval vs classic eval, 4 threads",
+              spec_new("tuned-4", 4, budget, 0),
+              spec_kind(ENG_OLD_EVAL, "classic-4", 4, budget, 0), games, plies);
   } else if (strcmp(which, "eval-nodes") == 0) {
     uint64_t nodes = (uint64_t)budget;
-    run_match("Ablation 2b: new eval vs old eval, 1 thread, equal nodes",
-              spec_new("new-eval", 1, 0, nodes),
-              spec_kind(ENG_OLD_EVAL, "old-eval", 1, 0, nodes), games, plies);
+    run_match("Equal-node ablation: tuned eval vs classic eval, 1 thread",
+              spec_new("tuned", 1, 0, nodes),
+              spec_kind(ENG_OLD_EVAL, "classic", 1, 0, nodes), games, plies);
   } else if (strcmp(which, "search") == 0) {
     run_match("New search + old eval vs baseline, equal wall time",
               spec_kind(ENG_OLD_EVAL, "new-search", 1, budget, 0),
@@ -707,8 +711,8 @@ static void run_ablate(int argc, char **argv) {
               spec_new("new-1", 1, budget, 0), spec_kind(ENG_BASE, "baseline", 1, budget, 0), games,
               plies);
   } else if (strcmp(which, "base4") == 0) {
-    run_match("Ablation 3b: new 4-thread vs baseline, equal wall time",
-              spec_new("new-4", 4, budget, 0), spec_kind(ENG_BASE, "baseline", 1, budget, 0), games,
+    run_match("End-to-end: tuned 4-thread vs original baseline, equal wall time",
+              spec_new("tuned-4", 4, budget, 0), spec_kind(ENG_BASE, "baseline", 1, budget, 0), games,
               plies);
   } else if (strcmp(which, "cache") == 0) {
     printf("Eval-cache comparison, %d ms, initial position\n", budget);
@@ -727,14 +731,50 @@ static void run_ablate(int argc, char **argv) {
     game_set_local_eval_cache(0);
   } else {
     printf("Unknown ablation '%s'\n", which);
-    printf("Use threads, eval-time, eval-nodes, base1, base4, or cache\n");
+    printf("Use threads, eval-time, eval-time4, eval-nodes, base1, base4, or cache\n");
   }
+}
+
+static void run_eval_nps(int time_ms) {
+  if (time_ms < 20) {
+    time_ms = 200;
+  }
+  printf("Eval speed, %d ms, cold TT. Tuned uses game_evaluate; classic uses classic_evaluate.\n",
+         time_ms);
+  printf("Reproduce: ./checkers_bench nps %d\n", time_ms);
+  struct game_t initial;
+  struct game_t mid;
+  init_game(&initial);
+  build_midgame(&mid);
+  struct game_t *positions[2] = {&initial, &mid};
+  const char *names[2] = {"initial", "midgame"};
+  int threads[2] = {1, 4};
+  for (int p = 0; p < 2; p++) {
+    for (int t = 0; t < 2; t++) {
+      uint64_t nodes = 0;
+      double nps = 0;
+      search_set_evaluator(NULL);
+      char tuned[32];
+      snprintf(tuned, sizeof(tuned), "%s/tuned", names[p]);
+      scale_one(tuned, positions[p], threads[t], time_ms, &nodes, &nps);
+      search_set_evaluator(classic_evaluate);
+      char classic[32];
+      snprintf(classic, sizeof(classic), "%s/classic", names[p]);
+      scale_one(classic, positions[p], threads[t], time_ms, &nodes, &nps);
+    }
+  }
+  search_set_evaluator(NULL);
 }
 
 int main(int argc, char **argv) {
   init_zobrist();
   if (argc > 1 && strcmp(argv[1], "ablate") == 0) {
     run_ablate(argc, argv);
+    return 0;
+  }
+  if (argc > 1 && strcmp(argv[1], "nps") == 0) {
+    int time_ms = argc > 2 ? atoi(argv[2]) : 200;
+    run_eval_nps(time_ms);
     return 0;
   }
   if (argc > 1 && strcmp(argv[1], "smp") == 0) {

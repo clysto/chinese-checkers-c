@@ -39,6 +39,9 @@ struct search_limits_t {
   atomic_bool *cancel;
   /* 0: one worker per hardware thread. 1: deterministic single-thread search. */
   int threads;
+  /* Main search thread prints one line per completed depth. Helpers stay quiet.
+   * Left false (the zero value) so tests, bench, and the tuner print nothing. */
+  bool verbose;
 };
 
 struct search_info_t {

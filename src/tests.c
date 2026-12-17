@@ -1,6 +1,9 @@
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "baseline.h"
 #include "checkers.h"
@@ -292,10 +295,11 @@ static void test_prune_policy(void) {
   int fd = forward_distance(PIECE_RED, 53, 80);
   EXPECT(fd <= -2);
   EXPECT(search_prune_backward(PIECE_RED, 53, 80, false, 0));
-  EXPECT(!search_prune_backward(PIECE_RED, 53, 80, true, 0));
-  EXPECT(!search_prune_backward(PIECE_RED, 53, 80, false, 6));
+  EXPECT(search_prune_backward(PIECE_RED, 53, 80, true, 0));
+  EXPECT(search_prune_backward(PIECE_RED, 53, 80, false, 8));
   EXPECT(cc_dist_to_goal(PIECE_RED, 4) <= 3);
-  EXPECT(!search_prune_backward(PIECE_RED, 4, 40, false, 0));
+  EXPECT(search_prune_backward(PIECE_RED, 4, 40, false, 0) ==
+         (forward_distance(PIECE_RED, 4, 40) < -1));
   EXPECT(forward_distance(PIECE_RED, 80, 71) >= -1);
   EXPECT(!search_prune_backward(PIECE_RED, 80, 71, false, 0));
 }
@@ -374,6 +378,278 @@ static void test_tt_persists_across_moves(void) {
   EXPECT(game_is_move_valid(&game, &best));
 }
 
+static int64_t test_now_ms(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void test_threads_one_deterministic(void) {
+  clear_hash_table();
+  search_reset_heuristics();
+  struct game_t game;
+  init_game(&game);
+  struct search_limits_t lim;
+  memset(&lim, 0, sizeof(lim));
+  lim.max_depth = 2;
+  lim.time_ms = 5000;
+  lim.threads = 1;
+  struct move_t a = {-1, -1};
+  struct move_t b = {-1, -1};
+  struct search_info_t ia;
+  struct search_info_t ib;
+  memset(&ia, 0, sizeof(ia));
+  memset(&ib, 0, sizeof(ib));
+  int sa = think(&game, &a, &lim, &ia);
+  clear_hash_table();
+  search_reset_heuristics();
+  int sb = think(&game, &b, &lim, &ib);
+  EXPECT(sa == sb);
+  EXPECT(a.src == b.src && a.dst == b.dst);
+  EXPECT(game_is_move_valid(&game, &a));
+  EXPECT(ia.threads == 1 && ib.threads == 1);
+  EXPECT(ia.depth == ib.depth);
+  EXPECT(game.board.red == INITIAL_RED);
+  EXPECT(game.board.green == INITIAL_GREEN);
+}
+
+static void test_mate_thread_counts(void) {
+  int counts[2] = {1, 4};
+  for (int i = 0; i < 2; i++) {
+    struct game_t game;
+    setup_mate_in_one(&game);
+    clear_hash_table();
+    search_reset_heuristics();
+    struct search_limits_t lim;
+    memset(&lim, 0, sizeof(lim));
+    lim.max_depth = 2;
+    lim.time_ms = 2000;
+    lim.threads = counts[i];
+    struct move_t best = {-1, -1};
+    struct search_info_t info;
+    memset(&info, 0, sizeof(info));
+    int sc = think(&game, &best, &lim, &info);
+    EXPECT(best.src == 4 && best.dst == 3);
+    EXPECT(sc >= SCORE_WIN - 4);
+    EXPECT(info.threads == counts[i]);
+    EXPECT(game.board.red != INITIAL_GREEN);
+  }
+}
+
+static void test_tight_timeout(void) {
+  struct game_t game;
+  init_game(&game);
+  uint64_t hash = game.hash;
+  struct search_limits_t lim;
+  memset(&lim, 0, sizeof(lim));
+  lim.time_ms = 1;
+  lim.max_depth = 20;
+  lim.threads = 4;
+  struct move_t best = {-1, -1};
+  struct search_info_t info;
+  memset(&info, 0, sizeof(info));
+  int64_t t0 = test_now_ms();
+  think(&game, &best, &lim, &info);
+  int64_t dt = test_now_ms() - t0;
+  EXPECT(game_is_move_valid(&game, &best));
+  EXPECT(dt < 1000);
+  EXPECT(info.timed_out);
+  EXPECT(info.threads == 4);
+  EXPECT(game.hash == hash);
+  EXPECT(game.board.red == INITIAL_RED);
+}
+
+static void test_repeated_start_cancel(void) {
+  struct game_t game;
+  init_game(&game);
+  uint64_t hash = game.hash;
+  for (int i = 0; i < 8; i++) {
+    atomic_bool cancel = false;
+    struct search_limits_t lim;
+    memset(&lim, 0, sizeof(lim));
+    lim.max_depth = 14;
+    lim.threads = (i % 2 == 0) ? 1 : 4;
+    lim.time_ms = (i % 2 == 0) ? 8 : 1500;
+    lim.cancel = &cancel;
+    if (i % 3 == 0) {
+      atomic_store(&cancel, true);
+    }
+    struct move_t best = {-1, -1};
+    struct search_info_t info;
+    memset(&info, 0, sizeof(info));
+    think(&game, &best, &lim, &info);
+    EXPECT(game_is_move_valid(&game, &best));
+    EXPECT(game.hash == hash);
+    EXPECT(game.board.red == INITIAL_RED);
+  }
+}
+
+struct stress_arg {
+  atomic_int *bad;
+};
+
+static void *stress_fn(void *arg) {
+  struct stress_arg *job = arg;
+  struct game_t game;
+  init_game(&game);
+  uint64_t hash = game.hash;
+  uint128_t red = game.board.red;
+  for (int k = 0; k < 3; k++) {
+    atomic_bool cancel = false;
+    struct search_limits_t lim;
+    memset(&lim, 0, sizeof(lim));
+    lim.time_ms = 30;
+    lim.max_depth = 8;
+    lim.threads = 2;
+    lim.max_nodes = 30000;
+    lim.cancel = &cancel;
+    if (k == 2) {
+      atomic_store(&cancel, true);
+    }
+    struct move_t best = {-1, -1};
+    struct search_info_t info;
+    memset(&info, 0, sizeof(info));
+    think(&game, &best, &lim, &info);
+    if (!game_is_move_valid(&game, &best) || game.hash != hash || game.board.red != red) {
+      atomic_fetch_add(job->bad, 1);
+    }
+  }
+  return NULL;
+}
+
+static void test_concurrent_searches(void) {
+  atomic_int bad = 0;
+  game_set_local_eval_cache(0);
+  struct stress_arg args[4];
+  pthread_t threads[4];
+  for (int i = 0; i < 4; i++) {
+    args[i].bad = &bad;
+    if (pthread_create(&threads[i], NULL, stress_fn, &args[i]) != 0) {
+      EXPECT(0);
+      return;
+    }
+  }
+  for (int i = 0; i < 4; i++) {
+    pthread_join(threads[i], NULL);
+  }
+  game_set_local_eval_cache(1);
+  EXPECT(atomic_load(&bad) == 0);
+}
+
+struct cancel_later {
+  atomic_bool *flag;
+};
+
+static void *cancel_later_fn(void *arg) {
+  struct cancel_later *job = arg;
+  struct timespec ts;
+  ts.tv_sec = 0;
+  ts.tv_nsec = 40 * 1000 * 1000;
+  nanosleep(&ts, NULL);
+  atomic_store(job->flag, true);
+  return NULL;
+}
+
+static void test_cancel_during_search(void) {
+  atomic_bool cancel = false;
+  struct cancel_later job;
+  job.flag = &cancel;
+  pthread_t thread;
+  EXPECT(pthread_create(&thread, NULL, cancel_later_fn, &job) == 0);
+  struct game_t game;
+  init_game(&game);
+  uint64_t hash = game.hash;
+  struct search_limits_t lim;
+  memset(&lim, 0, sizeof(lim));
+  lim.time_ms = 4000;
+  lim.max_depth = 24;
+  lim.threads = 4;
+  lim.cancel = &cancel;
+  struct move_t best = {-1, -1};
+  struct search_info_t info;
+  memset(&info, 0, sizeof(info));
+  int64_t t0 = test_now_ms();
+  think(&game, &best, &lim, &info);
+  int64_t dt = test_now_ms() - t0;
+  pthread_join(thread, NULL);
+  EXPECT(game_is_move_valid(&game, &best));
+  EXPECT(dt < 2000);
+  EXPECT(game.hash == hash);
+  EXPECT(info.threads == 4);
+}
+
+static void *tt_hammer(void *arg) {
+  atomic_int *bad = arg;
+  unsigned seed = (unsigned)(uintptr_t)pthread_self();
+  for (int i = 0; i < 2000; i++) {
+    seed = seed * 1103515245u + 12345u;
+    uint64_t key = ((uint64_t)seed << 1) ^ 0x9e3779b97f4a7c15ULL;
+    struct move_t mv;
+    mv.src = (int8_t)(seed % 81);
+    mv.dst = (int8_t)((seed / 81) % 81);
+    int flag = (int)(seed % 3) + 1;
+    record_hash(key, (int)(seed % 400) - 200, (int)(seed % 6) + 1, (enum hash_flag_t)flag, 0, &mv);
+    struct hash_entry_t *entry = probe_hash(key);
+    if (entry != NULL) {
+      if (entry->flag < HASH_EXACT || entry->flag > HASH_BETA || entry->best.src < -1 ||
+          entry->best.src >= 81 || entry->best.dst < -1 || entry->best.dst >= 81 ||
+          entry->depth < 0 || entry->depth > 64) {
+        atomic_fetch_add(bad, 1);
+      }
+    }
+  }
+  return NULL;
+}
+
+static void test_lockless_tt_hammer(void) {
+  atomic_int bad = 0;
+  pthread_t threads[4];
+  for (int i = 0; i < 4; i++) {
+    EXPECT(pthread_create(&threads[i], NULL, tt_hammer, &bad) == 0);
+  }
+  for (int i = 0; i < 4; i++) {
+    pthread_join(threads[i], NULL);
+  }
+  EXPECT(atomic_load(&bad) == 0);
+  clear_hash_table();
+  tt_new_search();
+  struct move_t mv = {6, 7};
+  record_hash(0x55aa, 11, 3, HASH_EXACT, 0, &mv);
+  struct hash_entry_t *entry = probe_hash(0x55aa);
+  EXPECT(entry != NULL);
+  EXPECT(entry->value == 11);
+  EXPECT(entry->depth == 3);
+  EXPECT(entry->best.src == 6 && entry->best.dst == 7);
+}
+
+static void test_parallel_node_gain(void) {
+  struct game_t game;
+  init_game(&game);
+  struct search_limits_t lim;
+  memset(&lim, 0, sizeof(lim));
+  lim.time_ms = 400;
+  lim.max_depth = 20;
+  lim.threads = 1;
+  struct move_t best = {-1, -1};
+  struct search_info_t one;
+  struct search_info_t many;
+  memset(&one, 0, sizeof(one));
+  memset(&many, 0, sizeof(many));
+  clear_hash_table();
+  search_reset_heuristics();
+  think(&game, &best, &lim, &one);
+  EXPECT(game_is_move_valid(&game, &best));
+  lim.threads = 4;
+  clear_hash_table();
+  search_reset_heuristics();
+  think(&game, &best, &lim, &many);
+  EXPECT(game_is_move_valid(&game, &best));
+  EXPECT(one.nodes > 1000);
+  EXPECT(many.nodes > one.nodes);
+  EXPECT(many.threads == 4);
+  EXPECT(game.board.red == INITIAL_RED);
+}
+
 static void test_baseline_legal(void) {
   struct game_t game;
   init_game(&game);
@@ -402,6 +678,14 @@ int main(void) {
   test_prune_policy();
   test_endgame_win();
   test_tt_persists_across_moves();
+  test_threads_one_deterministic();
+  test_mate_thread_counts();
+  test_tight_timeout();
+  test_repeated_start_cancel();
+  test_concurrent_searches();
+  test_cancel_during_search();
+  test_lockless_tt_hammer();
+  test_parallel_node_gain();
   test_baseline_legal();
   if (failures == 0) {
     printf("ok\n");

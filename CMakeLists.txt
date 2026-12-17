@@ -97,11 +97,11 @@ elseif(ZIG_CROSS_COMPILE_WINDOWS OR WIN32)
   target_include_directories(checkers_gui PRIVATE ${CMAKE_SOURCE_DIR}/external/raylib-5.5_win64_mingw-w64/include)
   target_link_libraries(checkers_gui PRIVATE ${CMAKE_SOURCE_DIR}/external/raylib-5.5_win64_mingw-w64/lib/raylib.dll)
 else()
-  # macOS. The live-resize hook calls GLFW's window-refresh callback. Raylib's
-  # shared library does not export that symbol; the static archive does, because
-  # it contains the bundled GLFW objects. Prefer the archive when it is present
-  # (the official raylib-5.5_macos package ships both). A dylib-only tree still
-  # links, and the hook then stays off.
+  # macOS. Live resize is an NSWindowDidResizeNotification observer in
+  # src/gui/macos_resize.m, so it works whether raylib is a static archive or a
+  # dylib (a dylib does not export GLFW). Prefer the archive when the official
+  # raylib-5.5_macos package ships both. The .m file is MRC: do not pass
+  # -fobjc-arc.
   message(STATUS "Linking macOS raylib")
   set(_raylib_mac "${CMAKE_SOURCE_DIR}/external/raylib-5.5_macos")
   target_include_directories(checkers_gui PRIVATE "${_raylib_mac}/include")
@@ -113,8 +113,20 @@ else()
       "-framework CoreVideo"
       "-framework OpenGL")
   else()
-    target_link_libraries(checkers_gui PRIVATE "${_raylib_mac}/lib/libraylib.dylib")
+    target_link_libraries(checkers_gui PRIVATE
+      "${_raylib_mac}/lib/libraylib.dylib"
+      "-framework Cocoa")
   endif()
+  if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.16")
+    enable_language(OBJC)
+    set_source_files_properties(src/gui/macos_resize.m PROPERTIES
+      COMPILE_FLAGS "-fno-objc-arc")
+  else()
+    set_source_files_properties(src/gui/macos_resize.m PROPERTIES
+      LANGUAGE C
+      COMPILE_FLAGS "-x objective-c -fno-objc-arc")
+  endif()
+  target_sources(checkers_gui PRIVATE src/gui/macos_resize.m)
 endif()
 
 target_link_libraries(checkers_gui PRIVATE m Threads::Threads)

@@ -794,6 +794,78 @@ static void test_eval_features(void) {
   }
 }
 
+static int side_score_gap(const struct game_t *game) {
+  int red = 0;
+  int green = 0;
+  cc_eval_side_scores(game, &red, &green);
+  int diff[EVAL_FEATURE_COUNT];
+  int phase = 0;
+  cc_eval_diff(game, diff, &phase);
+  int combined = cc_eval_combine(diff, phase, NULL, NULL);
+  return (red - green) - combined;
+}
+
+static void test_side_scores(void) {
+  struct game_t game;
+  init_game(&game);
+
+  int red = 1;
+  int green = 1;
+  cc_eval_side_scores(NULL, &red, &green);
+  EXPECT(red == 0);
+  EXPECT(green == 0);
+  cc_eval_side_scores(&game, NULL, NULL);
+  cc_eval_side_scores(&game, &red, NULL);
+  cc_eval_side_scores(&game, NULL, &green);
+
+  cc_eval_side_scores(&game, &red, &green);
+  int diff[EVAL_FEATURE_COUNT];
+  int phase = -1;
+  cc_eval_diff(&game, diff, &phase);
+  int combined = cc_eval_combine(diff, phase, NULL, NULL);
+  EXPECT(phase == 0);
+  EXPECT(diff[EVAL_FT_TEMPO] == 1);
+  /* Phase 0 divides an exact multiple, so the split matches the combine. */
+  EXPECT(side_score_gap(&game) == 0);
+  EXPECT(red - green == combined);
+  EXPECT(red > green);
+
+  int red_only = 0;
+  cc_eval_side_scores(&game, &red_only, NULL);
+  EXPECT(red_only == red);
+
+  /* Tempo follows the side to move. The opening is symmetric, so handing
+   * tempo to green swaps the two scores. */
+  game.turn = PIECE_GREEN;
+  int red_g = 0;
+  int green_g = 0;
+  cc_eval_side_scores(&game, &red_g, &green_g);
+  EXPECT(red_g == green);
+  EXPECT(green_g == red);
+  EXPECT(side_score_gap(&game) == 0);
+  int green_diff[EVAL_FEATURE_COUNT];
+  int green_phase = -1;
+  cc_eval_diff(&game, green_diff, &green_phase);
+  EXPECT(green_diff[EVAL_FT_TEMPO] == -1);
+  EXPECT(cc_eval_combine(green_diff, green_phase, NULL, NULL) == red_g - green_g);
+
+  init_game(&game);
+  uint64_t rng = 0x51DE5C07EULL;
+  for (int step = 0; step < 16 && !is_game_over(&game); step++) {
+    int gap = side_score_gap(&game);
+    EXPECT(gap >= -1 && gap <= 1);
+    struct move_t buf[MAX_MOVES];
+    uint128_t from = game.turn == PIECE_RED ? game.board.red : game.board.green;
+    int n = gen_moves(&game.board, from, buf, MAX_MOVES);
+    EXPECT(n > 0);
+    if (n <= 0) {
+      break;
+    }
+    game_apply_move(&game, &buf[splitmix(&rng) % (uint64_t)n]);
+  }
+  EXPECT(side_score_gap(&game) >= -1 && side_score_gap(&game) <= 1);
+}
+
 static void test_baseline_legal(void) {
   struct game_t game;
   init_game(&game);
@@ -831,6 +903,7 @@ int main(void) {
   test_lockless_tt_hammer();
   test_parallel_node_gain();
   test_eval_features();
+  test_side_scores();
   test_baseline_legal();
   if (failures == 0) {
     printf("ok\n");

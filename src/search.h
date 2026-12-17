@@ -37,10 +37,11 @@ struct search_limits_t {
   const uint64_t *history;
   int history_len;
   atomic_bool *cancel;
-  /* 0: one worker per hardware thread. 1: deterministic single-thread search. */
+  /* 0: one worker per hardware thread. 1: deterministic single-thread search.
+   * Larger values are clamped to the engine's thread cap. */
   int threads;
-  /* Main search thread prints one line per completed depth. Helpers stay quiet.
-   * Left false (the zero value) so tests, bench, and the tuner print nothing. */
+  /* Ignored by the search. The engine stays quiet so tests, bench, and the
+   * tuner print nothing. The GUI writes one summary line after each AI move. */
   bool verbose;
 };
 

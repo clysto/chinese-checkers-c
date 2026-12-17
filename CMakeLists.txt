@@ -12,6 +12,12 @@ set(CMAKE_C_EXTENSIONS ON)
 
 # Portable by default. Turn this on for a local speed build.
 option(CHECKERS_MARCH_NATIVE "Compile with -march=native (not portable)" OFF)
+option(CHECKERS_ASAN "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+option(CHECKERS_TSAN "Build with ThreadSanitizer" OFF)
+
+if(CHECKERS_ASAN AND CHECKERS_TSAN)
+  message(FATAL_ERROR "CHECKERS_ASAN and CHECKERS_TSAN cannot be combined")
+endif()
 
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
   set(CMAKE_C_FLAGS_RELEASE "-O3 -DNDEBUG")
@@ -21,10 +27,23 @@ if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     add_compile_options(-march=native)
     message(STATUS "march=native enabled")
   endif()
+  if(CHECKERS_ASAN)
+    message(STATUS "AddressSanitizer enabled")
+    add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer -g -O1)
+    add_link_options(-fsanitize=address,undefined)
+  endif()
+  if(CHECKERS_TSAN)
+    message(STATUS "ThreadSanitizer enabled")
+    add_compile_options(-fsanitize=thread -fno-omit-frame-pointer -g -O1)
+    add_link_options(-fsanitize=thread)
+  endif()
 
   # Executables can use -flto through the compiler driver. CheckIPOSupported
   # also tries to archive a static library, which needs llvm-ar/gcc-ar and is
   # a stricter requirement than this project has.
+  if(CHECKERS_ASAN OR CHECKERS_TSAN)
+    set(CHECKERS_LTO_OK OFF)
+  else()
   set(_lto_src "${CMAKE_BINARY_DIR}/checkers_lto_probe.c")
   file(WRITE "${_lto_src}" "int main(void){return 0;}\n")
   try_compile(CHECKERS_LTO_OK
@@ -41,6 +60,7 @@ if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
   else()
     message(STATUS "Release LTO unavailable; keeping -O3")
   endif()
+  endif()
 endif()
 
 set(CHECKERS_CORE
@@ -49,9 +69,14 @@ set(CHECKERS_CORE
   src/baseline.c
 )
 
+find_package(Threads REQUIRED)
+
 add_executable(checkers src/main.c ${CHECKERS_CORE})
 add_executable(checkers_tests src/tests.c ${CHECKERS_CORE})
 add_executable(checkers_bench src/bench.c ${CHECKERS_CORE})
+target_link_libraries(checkers PRIVATE Threads::Threads)
+target_link_libraries(checkers_tests PRIVATE Threads::Threads)
+target_link_libraries(checkers_bench PRIVATE Threads::Threads)
 
 add_executable(checkers_gui
   src/gui/main.c
@@ -74,4 +99,4 @@ else()
   target_link_libraries(checkers_gui PRIVATE ${CMAKE_SOURCE_DIR}/external/raylib-5.5_macos/lib/libraylib.dylib)
 endif()
 
-target_link_libraries(checkers_gui PRIVATE m pthread)
+target_link_libraries(checkers_gui PRIVATE m Threads::Threads)

@@ -39,8 +39,8 @@ int main(int argc, char **argv) {
     dt = 1;
   }
   double nps = (double)info.nodes * 1000.0 / (double)dt;
-  printf("move %02d->%02d  score %d  depth %d  nodes %llu  time %lld ms  nps %.0f\n",
+  printf("move %02d->%02d  score %d  depth %d  nodes %llu  time %lld ms  nps %.0f  threads %d\n",
          best.src, best.dst, score, info.depth, (unsigned long long)info.nodes,
-         (long long)dt, nps);
+         (long long)dt, nps, info.threads);
   return best.src < 0 ? 1 : 0;
 }

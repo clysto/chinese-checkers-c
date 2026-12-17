@@ -1,5 +1,7 @@
 #include "checkers.h"
 
+#include <sched.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -83,14 +85,9 @@ static uint128_t goal_masks[2];
 static int8_t goal_layers[2][4][4];
 static int goal_layer_n[2][4];
 static int8_t goal_order[2][10];
-static int geometry_ready = 0;
+static atomic_int geometry_state = 0;
 
-static void init_geometry(void) {
-  if (geometry_ready) {
-    return;
-  }
-  geometry_ready = 1;
-
+static void init_geometry_tables(void) {
   for (int s = 0; s < 81; s++) {
     uint128_t adj = ADJ_POSITIONS[s];
     neigh_n[s] = 0;
@@ -165,17 +162,44 @@ static void init_geometry(void) {
   }
 }
 
+static void init_geometry(void) {
+  int state = atomic_load_explicit(&geometry_state, memory_order_acquire);
+  if (state == 2) {
+    return;
+  }
+  int expected = 0;
+  if (atomic_compare_exchange_strong_explicit(&geometry_state, &expected, 1,
+                                              memory_order_acq_rel,
+                                              memory_order_acquire)) {
+    init_geometry_tables();
+    atomic_store_explicit(&geometry_state, 2, memory_order_release);
+    return;
+  }
+  while (atomic_load_explicit(&geometry_state, memory_order_acquire) != 2) {
+    sched_yield();
+  }
+}
+
 static uint64_t rand64(void) {
   return (uint64_t)rand() ^ ((uint64_t)rand() << 15) ^ ((uint64_t)rand() << 30) ^
          ((uint64_t)rand() << 45) ^ ((uint64_t)rand() << 60);
 }
 
 void init_zobrist(void) {
-  static int ready = 0;
-  if (ready) {
+  static atomic_int ready = 0;
+  int state = atomic_load_explicit(&ready, memory_order_acquire);
+  if (state == 2) {
     return;
   }
-  ready = 1;
+  int expected = 0;
+  if (!atomic_compare_exchange_strong_explicit(&ready, &expected, 1,
+                                               memory_order_acq_rel,
+                                               memory_order_acquire)) {
+    while (atomic_load_explicit(&ready, memory_order_acquire) != 2) {
+      sched_yield();
+    }
+    return;
+  }
   srand(0xC0FFEE);
   _zobrist_color = rand64();
   for (int i = 0; i < 81; i++) {
@@ -184,6 +208,7 @@ void init_zobrist(void) {
     _zobrist[i][2] = rand64();
   }
   init_geometry();
+  atomic_store_explicit(&ready, 2, memory_order_release);
 }
 
 uint64_t game_hash(struct game_t *game) {
@@ -571,14 +596,14 @@ static void forward_features(const struct board_t *board, enum color_t color,
 #define EVAL_CACHE_BITS 16
 #define EVAL_CACHE_SIZE (1 << EVAL_CACHE_BITS)
 #define EVAL_CACHE_MASK (EVAL_CACHE_SIZE - 1)
+#define EVAL_CACHE_VALID ((uint64_t)1 << 32)
 
-struct eval_cache_entry {
-  uint64_t key;
-  int value;
-  uint8_t used;
+struct eval_cache_slot {
+  _Atomic uint64_t key;
+  _Atomic uint64_t data;
 };
 
-static struct eval_cache_entry eval_cache[EVAL_CACHE_SIZE];
+static struct eval_cache_slot eval_cache[EVAL_CACHE_SIZE];
 
 static int compute_evaluate(struct game_t *game) {
   if (game->board.red == INITIAL_GREEN) {
@@ -602,14 +627,18 @@ static int compute_evaluate(struct game_t *game) {
 int game_evaluate(struct game_t *game) {
   init_geometry();
   uint64_t key = game->hash;
-  struct eval_cache_entry *slot = &eval_cache[key & EVAL_CACHE_MASK];
-  if (slot->used && slot->key == key) {
-    return slot->value;
+  struct eval_cache_slot *slot = &eval_cache[key & EVAL_CACHE_MASK];
+  uint64_t k1 = atomic_load_explicit(&slot->key, memory_order_acquire);
+  uint64_t data = atomic_load_explicit(&slot->data, memory_order_relaxed);
+  uint64_t k2 = atomic_load_explicit(&slot->key, memory_order_relaxed);
+  if (k1 == k2 && (k1 ^ data) == key && (data & EVAL_CACHE_VALID) != 0) {
+    return (int)(int32_t)(uint32_t)data;
   }
   int value = compute_evaluate(game);
-  slot->key = key;
-  slot->value = value;
-  slot->used = 1;
+  uint64_t stored = EVAL_CACHE_VALID | (uint32_t)value;
+  atomic_store_explicit(&slot->key, 0, memory_order_relaxed);
+  atomic_store_explicit(&slot->data, stored, memory_order_relaxed);
+  atomic_store_explicit(&slot->key, key ^ stored, memory_order_release);
   return value;
 }
 

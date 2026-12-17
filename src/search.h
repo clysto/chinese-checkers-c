@@ -37,6 +37,8 @@ struct search_limits_t {
   const uint64_t *history;
   int history_len;
   atomic_bool *cancel;
+  /* 0: one worker per hardware thread. 1: deterministic single-thread search. */
+  int threads;
 };
 
 struct search_info_t {
@@ -46,7 +48,11 @@ struct search_info_t {
   uint64_t nodes;
   bool timed_out;
   bool partial;
+  int threads;
 };
+
+/* Resolves a requested thread count. 0 means hardware concurrency (at least 1). */
+int search_resolve_threads(int requested);
 
 int think(struct game_t *game, struct move_t *best_move,
           const struct search_limits_t *limits, struct search_info_t *info);

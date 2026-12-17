@@ -46,6 +46,8 @@ static bool result_ready = false;
 static bool search_inflight = false;
 static int search_generation = 0;
 static atomic_bool search_cancel = false;
+static pthread_t search_thread_id;
+static bool search_joinable = false;
 static bool ai_needed = false;
 
 enum { JOB_AI = 0, JOB_HINT = 1 };
@@ -89,6 +91,7 @@ static void *search_thread(void *arg) {
   memset(&lim, 0, sizeof(lim));
   lim.time_ms = job->kind == JOB_HINT ? 800 : 5000;
   lim.max_depth = 24;
+  lim.threads = 0;
   lim.history = job->hist;
   lim.history_len = job->hist_len;
   lim.cancel = &search_cancel;
@@ -109,7 +112,35 @@ static void *search_thread(void *arg) {
   return NULL;
 }
 
+static void join_search_thread(void) {
+  pthread_mutex_lock(&result_mu);
+  bool joinable = search_joinable;
+  pthread_t id = search_thread_id;
+  if (joinable) {
+    search_joinable = false;
+  }
+  pthread_mutex_unlock(&result_mu);
+  if (joinable) {
+    pthread_join(id, NULL);
+  }
+}
+
 static void start_search(int kind) {
+  pthread_mutex_lock(&result_mu);
+  if (search_inflight || game_over) {
+    pthread_mutex_unlock(&result_mu);
+    return;
+  }
+  bool join_old = search_joinable;
+  pthread_t old_id = search_thread_id;
+  if (join_old) {
+    search_joinable = false;
+  }
+  pthread_mutex_unlock(&result_mu);
+  if (join_old) {
+    pthread_join(old_id, NULL);
+  }
+
   pthread_mutex_lock(&result_mu);
   if (search_inflight || game_over) {
     pthread_mutex_unlock(&result_mu);
@@ -141,7 +172,10 @@ static void start_search(int kind) {
     free(job);
     return;
   }
-  pthread_detach(thread_id);
+  pthread_mutex_lock(&result_mu);
+  search_thread_id = thread_id;
+  search_joinable = true;
+  pthread_mutex_unlock(&result_mu);
 }
 
 static void request_new_game(void) {
@@ -168,9 +202,13 @@ static void push_history_and_apply(struct move_t move) {
 
 static void undo_turn(void) {
   pthread_mutex_lock(&result_mu);
-  bool busy = search_inflight;
+  if (search_inflight) {
+    atomic_store(&search_cancel, true);
+    search_generation++;
+    result_ready = false;
+  }
   pthread_mutex_unlock(&result_mu);
-  if (busy || history_len <= 0) {
+  if (history_len <= 0) {
     return;
   }
   game_undo_move(&game, &history[history_len - 1].move);
@@ -196,6 +234,13 @@ static void undo_turn(void) {
 }
 
 static void poll_search(void) {
+  pthread_mutex_lock(&result_mu);
+  bool finished = search_joinable && !search_inflight;
+  pthread_mutex_unlock(&result_mu);
+  if (finished) {
+    join_search_thread();
+  }
+
   struct move_t move = {-1, -1};
   int kind = JOB_AI;
   int gen = -1;
@@ -594,6 +639,7 @@ int main(int argc, char *argv[]) {
   }
 
   atomic_store(&search_cancel, true);
+  join_search_thread();
   CloseWindow();
   return 0;
 }

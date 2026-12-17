@@ -89,7 +89,20 @@ static void test_start_and_moves(void) {
   EXPECT(cc_goal_count(&game.board, PIECE_RED) == 0);
   EXPECT(cc_goal_count(&game.board, PIECE_GREEN) == 0);
   int eval = game_evaluate(&game);
-  EXPECT(eval == 0);
+  struct game_t green_turn = game;
+  green_turn.turn = PIECE_GREEN;
+  game_hash(&green_turn);
+  EXPECT(game_evaluate(&green_turn) == eval);
+  EXPECT(classic_evaluate(&game) == 0);
+  int weights_match = 1;
+  for (int i = 0; i < EVAL_FEATURE_COUNT; i++) {
+    if (EVAL_W_MG[i] != EVAL_W_MG_INIT[i] || EVAL_W_EG[i] != EVAL_W_EG_INIT[i]) {
+      weights_match = 0;
+    }
+  }
+  if (weights_match) {
+    EXPECT(eval == 0);
+  }
 
   expect_gen_matches(&game);
   game.turn = PIECE_GREEN;
@@ -650,6 +663,137 @@ static void test_parallel_node_gain(void) {
   EXPECT(game.board.red == INITIAL_RED);
 }
 
+static uint128_t map_bits(uint128_t bits, int (*map)(int)) {
+  uint128_t out = 0;
+  for (int p = 0; p < 81; p++) {
+    if ((bits >> p) & 1) {
+      out |= MASK_AT(map(p));
+    }
+  }
+  return out;
+}
+
+static int diag_sq(int p) {
+  return (p % 9) * 9 + (p / 9);
+}
+
+static int rot_sq(int p) {
+  return 80 - p;
+}
+
+static uint64_t splitmix(uint64_t *state) {
+  uint64_t x = *state;
+  x ^= x << 13;
+  x ^= x >> 7;
+  x ^= x << 17;
+  *state = x ? x : 0x9E3779B97F4A7C15ULL;
+  return *state;
+}
+
+static void test_eval_features(void) {
+  int seen[EVAL_PST_COUNT];
+  memset(seen, 0, sizeof(seen));
+  for (int p = 0; p < 81; p++) {
+    int id = cc_sym_id(p);
+    EXPECT(id >= 0 && id < EVAL_PST_COUNT);
+    EXPECT(cc_sym_id(diag_sq(p)) == id);
+    seen[id] = 1;
+  }
+  int unique = 0;
+  for (int i = 0; i < EVAL_PST_COUNT; i++) {
+    unique += seen[i];
+  }
+  EXPECT(unique == EVAL_PST_COUNT);
+  EXPECT(cc_sym_id(-1) == -1);
+  EXPECT(cc_sym_id(81) == -1);
+
+  struct game_t game;
+  init_game(&game);
+  int green[EVAL_FEATURE_COUNT];
+  int red[EVAL_FEATURE_COUNT];
+  int green_prog = 0;
+  int red_prog = 0;
+  cc_eval_features(&game.board, PIECE_GREEN, green, &green_prog);
+  cc_eval_features(&game.board, PIECE_RED, red, &red_prog);
+  EXPECT(green_prog == 20);
+  EXPECT(red_prog == 20);
+  EXPECT(green[EVAL_FT_PROG] == 20);
+  EXPECT(red[EVAL_FT_PROG] == 20);
+  EXPECT(green[EVAL_FT_HOME] == 10);
+  EXPECT(red[EVAL_FT_HOME] == 10);
+  EXPECT(green[EVAL_FT_GOAL] == 0);
+  EXPECT(red[EVAL_FT_GOAL] == 0);
+  EXPECT(green[EVAL_FT_MOBILITY] > 0);
+  EXPECT(green[EVAL_FT_MOBILITY] == red[EVAL_FT_MOBILITY]);
+  EXPECT(green[EVAL_FT_LAG1] == red[EVAL_FT_LAG1]);
+  EXPECT(green[EVAL_FT_LAG1] >= green[EVAL_FT_LAG2]);
+
+  int diff[EVAL_FEATURE_COUNT];
+  int phase = -1;
+  cc_eval_diff(&game, diff, &phase);
+  EXPECT(phase == 0);
+  EXPECT(diff[EVAL_FT_TEMPO] == 1);
+  for (int i = 0; i < EVAL_FT_TEMPO; i++) {
+    EXPECT(diff[i] == 0);
+  }
+
+  uint64_t rng = 0x123456789ULL;
+  for (int step = 0; step < 24 && !is_game_over(&game); step++) {
+    if (step == 0 || step == 8 || step == 16) {
+      struct game_t diagonal = game;
+      diagonal.board.red = map_bits(game.board.red, diag_sq);
+      diagonal.board.green = map_bits(game.board.green, diag_sq);
+      game_hash(&diagonal);
+      EXPECT(game_evaluate(&diagonal) == game_evaluate(&game));
+      EXPECT(classic_evaluate(&diagonal) == classic_evaluate(&game));
+
+      struct game_t rotated;
+      memset(&rotated, 0, sizeof(rotated));
+      rotated.board.red = map_bits(game.board.green, rot_sq);
+      rotated.board.green = map_bits(game.board.red, rot_sq);
+      rotated.turn = game.turn == PIECE_RED ? PIECE_GREEN : PIECE_RED;
+      rotated.round = game.round;
+      game_hash(&rotated);
+      EXPECT(game_evaluate(&rotated) == game_evaluate(&game));
+      EXPECT(classic_evaluate(&rotated) == classic_evaluate(&game));
+    }
+
+    int local_diff[EVAL_FEATURE_COUNT];
+    int local_phase = 0;
+    cc_eval_diff(&game, local_diff, &local_phase);
+    local_diff[EVAL_FT_TEMPO] = 0;
+    int linear = cc_eval_combine(local_diff, local_phase, EVAL_W_MG_INIT, EVAL_W_EG_INIT);
+    int classic = classic_evaluate(&game);
+    int classic_red = game.turn == PIECE_RED ? classic : -classic;
+    EXPECT(linear == classic_red);
+    EXPECT(classic == baseline_evaluate(&game));
+
+    cc_eval_diff(&game, local_diff, &local_phase);
+    int red_rel = cc_eval_combine(local_diff, local_phase, NULL, NULL);
+    int stm = game.turn == PIECE_RED ? red_rel : -red_rel;
+    if (stm > 20000) {
+      stm = 20000;
+    }
+    if (stm < -20000) {
+      stm = -20000;
+    }
+    int tuned_a = game_evaluate(&game);
+    int classic_a = classic_evaluate(&game);
+    EXPECT(tuned_a == stm);
+    EXPECT(game_evaluate(&game) == tuned_a);
+    EXPECT(classic_evaluate(&game) == classic_a);
+
+    struct move_t buf[MAX_MOVES];
+    uint128_t from = game.turn == PIECE_RED ? game.board.red : game.board.green;
+    int n = gen_moves(&game.board, from, buf, MAX_MOVES);
+    EXPECT(n > 0);
+    if (n <= 0) {
+      break;
+    }
+    game_apply_move(&game, &buf[splitmix(&rng) % (uint64_t)n]);
+  }
+}
+
 static void test_baseline_legal(void) {
   struct game_t game;
   init_game(&game);
@@ -686,6 +830,7 @@ int main(void) {
   test_cancel_during_search();
   test_lockless_tt_hammer();
   test_parallel_node_gain();
+  test_eval_features();
   test_baseline_legal();
   if (failures == 0) {
     printf("ok\n");

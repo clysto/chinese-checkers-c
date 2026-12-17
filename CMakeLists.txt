@@ -74,9 +74,11 @@ find_package(Threads REQUIRED)
 add_executable(checkers src/main.c ${CHECKERS_CORE})
 add_executable(checkers_tests src/tests.c ${CHECKERS_CORE})
 add_executable(checkers_bench src/bench.c ${CHECKERS_CORE})
+add_executable(checkers_tuner src/tuner.c ${CHECKERS_CORE})
 target_link_libraries(checkers PRIVATE Threads::Threads)
 target_link_libraries(checkers_tests PRIVATE Threads::Threads)
 target_link_libraries(checkers_bench PRIVATE Threads::Threads)
+target_link_libraries(checkers_tuner PRIVATE Threads::Threads m)
 
 add_executable(checkers_gui
   src/gui/main.c

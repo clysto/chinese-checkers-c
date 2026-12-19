@@ -43,6 +43,10 @@ struct search_limits_t {
   /* Ignored by the search. The engine stays quiet so tests, bench, and the
    * tuner print nothing. The GUI writes one summary line after each AI move. */
   bool verbose;
+  /* Optional independent TT namespace for each side of a benchmark. */
+  uint64_t tt_salt;
+  /* For paired tests with and without the solo endgame table. */
+  bool disable_endgame;
 };
 
 struct search_info_t {
@@ -58,12 +62,14 @@ struct search_info_t {
   uint64_t tt_cutoffs;
 };
 
-/* NULL restores game_evaluate. Used to play the new search with the old eval. */
+/* Per calling thread, inherited by its helpers. NULL restores game_evaluate.
+ * Each evaluator has a separate namespace in the transposition table. */
 void search_set_evaluator(int (*fn)(struct game_t *));
 
 /* Resolves a requested thread count. 0 means hardware concurrency (at least 1). */
 int search_resolve_threads(int requested);
 
+/* A finished game (including threefold repetition) returns no move, {-1,-1}. */
 int think(struct game_t *game, struct move_t *best_move,
           const struct search_limits_t *limits, struct search_info_t *info);
 

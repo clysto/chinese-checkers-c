@@ -14,10 +14,6 @@
 #include "../checkers.h"
 #include "../search.h"
 
-#if defined(__APPLE__)
-#include "macos_resize.h"
-#endif
-
 #define SCREEN_WIDTH 400
 #define SCREEN_HEIGHT 640
 #define MIN_SCREEN_WIDTH 320
@@ -25,25 +21,14 @@
 #define MIN_SCALE 0.35f
 #define SQRT3 (1.7320508075688772)
 #define BAR_H 78
-#define HIST_CAP 256
 
-#if !defined(__APPLE__)
-/* GLFW is compiled into raylib. The prebuilt shared library does not export it,
- * so the declaration is weak: a static link resolves the real callback, and a
- * dylib-only link leaves the pointer null and still builds. macOS live resize
- * does not use this hook (see macos_resize.m). */
+/* The raylib archives include GLFW but ship without its headers. */
 typedef struct GLFWwindow GLFWwindow;
-typedef void (*glfw_refresh_fun)(GLFWwindow *window);
+typedef void (*GLFWwindowsizefun)(GLFWwindow *, int, int);
+extern GLFWwindow *glfwGetCurrentContext(void);
+extern GLFWwindowsizefun glfwSetWindowSizeCallback(GLFWwindow *, GLFWwindowsizefun);
 
-#if defined(__GNUC__) || defined(__clang__)
-#define RAYLIB_WEAK __attribute__((weak))
-#else
-#define RAYLIB_WEAK
-#endif
-
-RAYLIB_WEAK glfw_refresh_fun glfwSetWindowRefreshCallback(GLFWwindow *window,
-                                                         glfw_refresh_fun callback);
-#endif
+static GLFWwindowsizefun raylib_window_size;
 
 struct game_t game;
 int selected = -1;
@@ -60,10 +45,10 @@ struct played_t {
   int ai_score;
 };
 
-static struct played_t history[HIST_CAP];
-static int history_len = 0;
-static uint64_t pos_hist[HIST_CAP];
-static int pos_hist_len = 0;
+static struct played_t *history;
+static uint64_t *pos_hist;
+static int history_len;
+static int history_capacity;
 /* Last completed AI search. Cleared until the first one finishes, and by New. */
 static bool hud_has_score = false;
 static int hud_ai_score = 0;
@@ -90,7 +75,7 @@ struct search_job {
   struct game_t snapshot;
   int gen;
   int hist_len;
-  uint64_t hist[HIST_CAP];
+  uint64_t hist[];
 };
 
 static inline void rotate60(float *x, float *y) {
@@ -123,7 +108,6 @@ static void restore_hud_score(void) {
 static void reset_position(void) {
   init_game(&game);
   history_len = 0;
-  pos_hist_len = 0;
   clear_hud_score();
   selected = -1;
   selected_moves = 0;
@@ -214,18 +198,18 @@ static void start_search(void) {
     pthread_mutex_unlock(&result_mu);
     return;
   }
-  struct search_job *job = malloc(sizeof(*job));
+  size_t history_bytes = (size_t)history_len * sizeof(*pos_hist);
+  struct search_job *job = malloc(sizeof(*job) + history_bytes);
   if (job == NULL) {
     pthread_mutex_unlock(&result_mu);
     return;
   }
   job->snapshot = game;
   job->gen = search_generation;
-  job->hist_len = pos_hist_len;
-  if (job->hist_len > HIST_CAP) {
-    job->hist_len = HIST_CAP;
+  job->hist_len = history_len;
+  if (history_bytes) {
+    memcpy(job->hist, pos_hist, history_bytes);
   }
-  memcpy(job->hist, pos_hist, (size_t)job->hist_len * sizeof(uint64_t));
   search_inflight = true;
   result_ready = false;
   atomic_store(&search_cancel, false);
@@ -261,18 +245,30 @@ static void choose_color(enum color_t color) {
   request_new_game();
 }
 
-static void push_history_and_apply(struct move_t move) {
-  if (pos_hist_len < HIST_CAP) {
-    pos_hist[pos_hist_len++] = game.hash;
+static bool position_finished(void) {
+  return is_game_over(&game) || game_threefold(pos_hist, history_len, game.hash);
+}
+
+static bool push_history_and_apply(struct move_t move) {
+  if (history_len == history_capacity) {
+    int cap = history_capacity ? 2 * history_capacity : 256;
+    struct played_t *played = realloc(history, (size_t)cap * sizeof(*played));
+    if (!played) {
+      return false;
+    }
+    history = played;
+    uint64_t *hashes = realloc(pos_hist, (size_t)cap * sizeof(*hashes));
+    if (!hashes) {
+      return false;
+    }
+    pos_hist = hashes;
+    history_capacity = cap;
   }
-  if (history_len < HIST_CAP) {
-    history[history_len].move = move;
-    history[history_len].side = game.turn;
-    history[history_len].has_score = hud_has_score;
-    history[history_len].ai_score = hud_ai_score;
-    history_len++;
-  }
+  pos_hist[history_len] = game.hash;
+  history[history_len++] = (struct played_t){move, game.turn, hud_has_score, hud_ai_score};
   game_apply_move(&game, &move);
+  game_over = position_finished();
+  return true;
 }
 
 static void undo_turn(void) {
@@ -288,21 +284,15 @@ static void undo_turn(void) {
   }
   game_undo_move(&game, &history[history_len - 1].move);
   history_len--;
-  if (pos_hist_len > 0) {
-    pos_hist_len--;
-  }
   if (history_len > 0 && history[history_len - 1].side == player_color) {
     game_undo_move(&game, &history[history_len - 1].move);
     history_len--;
-    if (pos_hist_len > 0) {
-      pos_hist_len--;
-    }
   }
   ai_last_move = (struct move_t){-1, -1};
   selected = -1;
   selected_moves = 0;
   restore_hud_score();
-  game_over = is_game_over(&game);
+  game_over = position_finished();
   if (!game_over && game.turn != player_color) {
     ai_needed = true;
   }
@@ -342,11 +332,14 @@ static void poll_search(void) {
      * the history entry so Undo can put this exact value back. */
     hud_has_score = true;
     hud_ai_score = info.score;
-    push_history_and_apply(move);
+    if (!push_history_and_apply(move)) {
+      restore_hud_score();
+      fprintf(stderr, "Cannot save move history\n");
+      return;
+    }
     ai_last_move = move;
     selected = -1;
     selected_moves = 0;
-    game_over = is_game_over(&game);
     log_ai_move(move, &info, elapsed);
   }
 
@@ -377,11 +370,14 @@ static void handle_click(int p) {
   }
   if ((selected_moves >> p) & 1) {
     struct move_t move = {(int8_t)selected, (int8_t)p};
-    push_history_and_apply(move);
+    if (!push_history_and_apply(move)) {
+      restore_hud_score();
+      fprintf(stderr, "Cannot save move history\n");
+      return;
+    }
     selected = -1;
     selected_moves = 0;
     ai_last_move = (struct move_t){-1, -1};
-    game_over = is_game_over(&game);
     if (!game_over) {
       atomic_store(&search_cancel, true);
       pthread_mutex_lock(&result_mu);
@@ -634,7 +630,10 @@ static void draw_score_hud(float scale) {
 
   char ai_line[48];
   char you_line[48];
-  if (!hud_has_score) {
+  if (game_over && !is_game_over(&game)) {
+    snprintf(ai_line, sizeof(ai_line), "AI: 0");
+    snprintf(you_line, sizeof(you_line), "You: 0");
+  } else if (!hud_has_score) {
     snprintf(ai_line, sizeof(ai_line), "AI: --");
     snprintf(you_line, sizeof(you_line), "You: --");
   } else {
@@ -655,6 +654,9 @@ static void draw_score_hud(float scale) {
 
 static const char *status_text(bool searching) {
   if (game_over) {
+    if (!is_game_over(&game)) {
+      return "Draw by repetition";
+    }
     bool red_won = game.board.red == INITIAL_GREEN;
     bool i_won = player_color == PIECE_RED ? red_won : !red_won;
     return i_won ? "You win" : "AI wins";
@@ -797,48 +799,20 @@ void gui_draw_board(float x0, float y0, float r, float gap, int screen_h, bool i
   }
 }
 
-/* `points_w/h` are the live window size in the same unit GetScreenWidth uses.
- * Pass 0 to read that from raylib. `backing_w/h` is the drawable in pixels;
- * pass 0 to leave the viewport raylib already installed. A macOS live-resize
- * step passes both, because BeginDrawing does not refresh the projection and
- * GetScreenWidth can still be the pre-drag size when our observer runs first.
- * Modelview is left alone: BeginDrawing reloads it and applies screenScale. */
-static void apply_live_projection(int points_w, int points_h, int backing_w, int backing_h) {
-  if (points_w < 1 || points_h < 1 || backing_w < 1 || backing_h < 1) {
-    return;
-  }
-  rlViewport(0, 0, backing_w, backing_h);
-  rlMatrixMode(RL_PROJECTION);
-  rlLoadIdentity();
-  rlOrtho(0, points_w, points_h, 0, 0, 1);
-  rlMatrixMode(RL_MODELVIEW);
-}
-
-/* Draws one frame. `input` is false while the platform is inside its modal
- * resize loop, so a drag cannot also press a button. */
-static int render_frame_sized(int points_w, int points_h, int backing_w, int backing_h, bool input) {
-  if (frame_busy) {
-    return 0;
-  }
+/* Both paths draw in raylib's logical coordinates. Only normal frames
+ * process clicks, frame timing and input events. */
+static int render_frame(bool input) {
   frame_busy = true;
 
   pthread_mutex_lock(&result_mu);
   bool searching = search_inflight;
   pthread_mutex_unlock(&result_mu);
 
-  /* Projection is installed before BeginDrawing. BeginDrawing only reloads the
-   * modelview (and the screen-scale matrix) and leaves this ortho in place.
-   * The viewport is set again afterwards so the clear covers the new drawable
-   * without wiping that modelview. */
-  apply_live_projection(points_w, points_h, backing_w, backing_h);
   BeginDrawing();
-  if (points_w > 0 && points_h > 0 && backing_w > 0 && backing_h > 0) {
-    rlViewport(0, 0, backing_w, backing_h);
-  }
   ClearBackground(GetColor(0xe8b061ff));
 
-  int w = points_w > 0 ? points_w : GetScreenWidth();
-  int h = points_h > 0 ? points_h : GetScreenHeight();
+  int w = GetScreenWidth();
+  int h = GetScreenHeight();
   if (w < 1) {
     w = 1;
   }
@@ -869,90 +843,29 @@ static int render_frame_sized(int points_w, int points_h, int backing_w, int bac
   }
 
   if (input) {
+    /* EndDrawing polls GLFW after submitting this frame. Resize events
+     * during that poll must be able to render before the drag ends. */
+    frame_busy = false;
     EndDrawing();
   } else {
-    /* Already inside GLFW's event loop. Polling here would nest that loop,
-     * and EndDrawing would also wait out the frame budget mid-drag. */
+    /* Never re-enter event polling or frame pacing from a GLFW callback. */
     rlDrawRenderBatchActive();
     SwapScreenBuffer();
+    frame_busy = false;
   }
-  frame_busy = false;
   return action;
 }
 
-static int render_frame(bool input) {
-  return render_frame_sized(0, 0, 0, 0, input);
-}
-
-#if defined(__APPLE__)
-/* Cocoa calls this on every drag step. Raylib's BeginDrawing does not rebuild
- * the projection, and GetScreenWidth may still be stale if this observer runs
- * before GLFW's windowDidResize: delegate, so the live point size and the
- * Retina backing size are passed in. */
-static void on_macos_live_resize(int points_w, int points_h, int backing_w, int backing_h) {
-  static bool in_resize_redraw = false;
-  if (in_resize_redraw || frame_busy || !IsWindowReady()) {
-    return;
+static void on_window_size(GLFWwindow *window, int width, int height) {
+  /* Let raylib update its screen size, projection and HiDPI viewport first. */
+  if (raylib_window_size) {
+    raylib_window_size(window, width, height);
   }
-  if (points_w < 1 || points_h < 1) {
-    return;
-  }
-  if (backing_w < 1) {
-    backing_w = points_w;
-  }
-  if (backing_h < 1) {
-    backing_h = points_h;
-  }
-  in_resize_redraw = true;
-  poll_search();
-  render_frame_sized(points_w, points_h, backing_w, backing_h, false);
-  in_resize_redraw = false;
-}
-#endif
-
-#if !defined(__APPLE__)
-/* Windows and Linux run a modal loop while the pointer drags a window edge,
- * so the main loop does not draw and the compositor scales the previous
- * framebuffer until the button is released. GLFW invokes this refresh hook
- * after the size callback has updated raylib's viewport. macOS does not use
- * it: GetWindowHandle() is an NSWindow*, and Cocoa does not reliably call the
- * refresh callback on each drag step. */
-static void on_window_refresh(GLFWwindow *window) {
-  (void)window;
-  if (frame_busy || !IsWindowReady()) {
+  if (width <= 0 || height <= 0 || frame_busy || !IsWindowReady()) {
     return;
   }
   poll_search();
   render_frame(false);
-}
-
-RAYLIB_WEAK GLFWwindow *glfwGetCurrentContext(void);
-#endif
-
-static void install_live_resize(void) {
-#if defined(__APPLE__)
-  if (macos_resize_install(GetWindowHandle(), on_macos_live_resize) != 0) {
-    fprintf(stderr, "checkers_gui: macOS live-resize hook was not installed\n");
-  }
-#else
-  if (glfwSetWindowRefreshCallback == NULL) {
-    return;
-  }
-  /* GetWindowHandle() is the GLFWwindow* on Linux and an HWND on Windows.
-   * The current-context symbol is the real GLFW window when raylib was linked
-   * statically and exported GLFW. A dylib leaves it null. */
-  GLFWwindow *window = NULL;
-  if (glfwGetCurrentContext != NULL) {
-    window = glfwGetCurrentContext();
-  }
-  if (window == NULL) {
-    window = (GLFWwindow *)GetWindowHandle();
-  }
-  if (window == NULL) {
-    return;
-  }
-  glfwSetWindowRefreshCallback(window, on_window_refresh);
-#endif
 }
 
 static void print_usage(FILE *out) {
@@ -1026,7 +939,13 @@ int main(int argc, char **argv) {
   InitWindow(SCREEN_WIDTH, SCREEN_HEIGHT, "Chinese Checkers");
   SetWindowMinSize(MIN_SCREEN_WIDTH, MIN_SCREEN_HEIGHT);
   SetTargetFPS(60);
-  install_live_resize();
+  /* GetWindowHandle returns a platform-native handle on macOS and Windows. */
+  GLFWwindow *window = glfwGetCurrentContext();
+  if (window) {
+    raylib_window_size = glfwSetWindowSizeCallback(window, on_window_size);
+  } else {
+    fprintf(stderr, "checkers_gui: no current GLFW context for live resize\n");
+  }
 
   const char *shot = getenv("CHECKERS_SCREENSHOT");
   int frames = 0;
@@ -1069,9 +988,11 @@ int main(int argc, char **argv) {
 
   atomic_store(&search_cancel, true);
   join_search_thread();
-#if defined(__APPLE__)
-  macos_resize_uninstall();
-#endif
+  if (window) {
+    glfwSetWindowSizeCallback(window, raylib_window_size);
+  }
+  free(history);
+  free(pos_hist);
   CloseWindow();
   return 0;
 }

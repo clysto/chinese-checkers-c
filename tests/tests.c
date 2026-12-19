@@ -8,6 +8,7 @@
 #include "../tools/baseline.h"
 #include "../src/checkers.h"
 #include "../src/search.h"
+#include "../src/endgame.h"
 
 static int failures = 0;
 
@@ -292,16 +293,80 @@ static void test_timeout_and_repetition(void) {
   EXPECT(game.board.red == board.red);
   EXPECT(game.hash == hash);
 
-  uint64_t h = game.hash;
-  memset(&lim, 0, sizeof(lim));
-  lim.history = &h;
-  lim.history_len = 1;
-  lim.max_depth = 3;
-  lim.time_ms = 1000;
-  int sc = think(&game, &best, &lim, &info);
-  EXPECT(sc == 0);
-  EXPECT(game_is_move_valid(&game, &best));
+  struct move_t cycle[] = {{53, 52}, {3, 4}, {52, 53}, {4, 3}};
+  uint64_t hist[8];
+  lim = (struct search_limits_t){.threads = 1, .max_depth = 4};
+  clear_hash_table();
+  search_reset_heuristics();
+  struct move_t fresh;
+  int expected = think(&game, &fresh, &lim, NULL);
+  for (int i = 0; i < 8; i++) {
+    hist[i] = game.hash;
+    EXPECT(game_is_move_valid(&game, &cycle[i % 4]));
+    game_apply_move(&game, &cycle[i % 4]);
+    if (i == 3) {
+      EXPECT(game.hash == hash);
+      EXPECT(!game_threefold(hist, 4, hash));
+      lim.history = hist;
+      lim.history_len = 4;
+      clear_hash_table();
+      search_reset_heuristics();
+      EXPECT(think(&game, &best, &lim, &info) == expected);
+      EXPECT(best.src == fresh.src && best.dst == fresh.dst);
+      EXPECT(info.nodes > 4 && info.depth == 4);
+    }
+  }
+  EXPECT(game_threefold(hist, 8, game.hash));
+  lim.history_len = 8;
+  for (int threads = 1; threads <= 4; threads *= 4) {
+    lim.threads = threads;
+    EXPECT(think(&game, &best, &lim, &info) == 0);
+    EXPECT(info.depth == 0 && info.nodes == 0 && !info.timed_out);
+    EXPECT(best.src == -1 && best.dst == -1);
+  }
   EXPECT(game.hash == hash);
+}
+
+static int constant_score(struct game_t *game) {
+  (void)game;
+  return 1234;
+}
+
+static void test_eval_isolation(void) {
+  struct game_t game;
+  init_game(&game);
+  struct move_t best;
+  struct search_info_t info;
+  struct search_limits_t lim = {.max_depth = 4, .threads = 1};
+  clear_hash_table();
+  int tuned = think(&game, &best, &lim, &info);
+  EXPECT(tuned != 1234);
+  search_set_evaluator(constant_score);
+  EXPECT(alpha_beta_search(&game, 4, SCORE_MIN, SCORE_MAX, &best, 0) == 1234);
+  struct hash_entry_t *saved = probe_hash(game.hash);
+  EXPECT(saved && saved->value == tuned);
+  lim.threads = 4;
+  lim.max_depth = 3;
+  clear_hash_table();
+  EXPECT(think(&game, &best, &lim, &info) == -1234);
+  EXPECT(probe_hash(game.hash) == NULL);
+
+  /* A previous occurrence in a child is live. A third is a draw,
+   * preferable to every other move with this synthetic evaluator. */
+  struct move_t repeat = {53, 52};
+  struct game_t child = game;
+  game_apply_move(&child, &repeat);
+  uint64_t history[] = {child.hash, child.hash};
+  lim = (struct search_limits_t){.max_depth = 1, .threads = 1,
+                                 .history = history, .history_len = 1};
+  clear_hash_table();
+  EXPECT(think(&game, &best, &lim, &info) == -1234);
+  lim.history_len = 2;
+  EXPECT(think(&game, &best, &lim, &info) == 0);
+  EXPECT(best.src == repeat.src && best.dst == repeat.dst);
+  search_set_evaluator(NULL);
+  clear_hash_table();
+  search_reset_heuristics();
 }
 
 static void test_prune_policy(void) {
@@ -794,6 +859,154 @@ static void test_eval_features(void) {
   }
 }
 
+/* Independent coordinate walk: gen_moves and game_is_move_valid share
+ * their bitboard implementation and can otherwise agree on the same bug. */
+static uint128_t reference_destinations(uint128_t occupied, int src) {
+  static const int dr[6] = {1, 0, -1, 0, 1, -1};
+  static const int dc[6] = {0, 1, 0, -1, -1, 1};
+  int queue[81] = {src};
+  int count = 1;
+  uint128_t reached = MASK_AT(src);
+  uint128_t steps = 0;
+  occupied &= ~MASK_AT(src);
+  for (int i = 0; i < count; i++) {
+    for (int k = 0; k < 6; k++) {
+      int r = queue[i] / 9 + dr[k], c = queue[i] % 9 + dc[k];
+      if (r < 0 || r > 8 || c < 0 || c > 8) {
+        continue;
+      }
+      if (!(occupied & MASK_AT(9 * r + c))) {
+        if (i == 0) {
+          steps |= MASK_AT(9 * r + c);
+        }
+        continue;
+      }
+      r += dr[k];
+      c += dc[k];
+      if (r < 0 || r > 8 || c < 0 || c > 8) {
+        continue;
+      }
+      int to = 9 * r + c;
+      if (!((occupied | reached) & MASK_AT(to))) {
+        queue[count++] = to;
+        reached |= MASK_AT(to);
+      }
+    }
+  }
+  return (steps | reached) & ~MASK_AT(src);
+}
+
+static void test_fast_features(void) {
+  uint64_t rng = 20261219;
+  for (int trial = 0; trial < 2000; trial++) {
+    struct game_t game = {.turn = trial % 2};
+    for (int i = 0; i < 20; i++) {
+      int p;
+      do {
+        p = (int)(splitmix(&rng) % 81);
+      } while ((game.board.red | game.board.green) & MASK_AT(p));
+      if (i < 10) {
+        game.board.red |= MASK_AT(p);
+      } else {
+        game.board.green |= MASK_AT(p);
+      }
+    }
+    game_hash(&game);
+    for (int c = 0; c < 2; c++) {
+      int f[EVAL_FEATURE_COUNT];
+      cc_eval_features(&game.board, c, f, NULL);
+      uint128_t mine = c == PIECE_RED ? game.board.red : game.board.green;
+      struct move_t moves[MAX_MOVES];
+      int n = gen_moves(&game.board, mine, moves, MAX_MOVES);
+      int mobility = 0, advance = 0, trail = 0;
+      uint128_t entries = 0;
+      uint128_t generated[81] = {0};
+      for (int j = 0; j < n; j++) {
+        int from = moves[j].src, to = moves[j].dst;
+        generated[from] |= MASK_AT(to);
+        int delta = forward_distance(c, from, to);
+        if (delta > 0) {
+          mobility++;
+          advance += delta;
+          if (!cc_is_goal(c, from) && cc_is_goal(c, to)) {
+            entries |= MASK_AT(to);
+          }
+          if (cc_dist_to_goal(c, from) == f[EVAL_FT_LAG1] && !cc_adjacent(from, to) &&
+              delta > trail) {
+            trail = delta;
+          }
+        }
+      }
+      for (int p = 0; p < 81; p++) {
+        if (mine & MASK_AT(p)) {
+          EXPECT(generated[p] == reference_destinations(game.board.red | game.board.green, p));
+        }
+      }
+      EXPECT(f[EVAL_FT_MOBILITY] == mobility);
+      EXPECT(f[EVAL_FT_ADVANCE] == advance);
+      EXPECT(f[EVAL_FT_TRAIL_JUMP] == trail);
+      EXPECT(f[EVAL_FT_ENTRIES] == popcount_u128(entries));
+    }
+    int diff[EVAL_FEATURE_COUNT], phase;
+    cc_eval_diff(&game, diff, &phase);
+    int full = cc_eval_combine(diff, phase, NULL, NULL);
+    EXPECT(game_evaluate(&game) == (game.turn == PIECE_RED ? full : -full));
+  }
+}
+
+static void test_solo_table(void) {
+  struct game_t game;
+  init_game(&game);
+  struct move_t m;
+  EXPECT(!cc_separated(&game.board));
+  EXPECT(cc_solo_distance(PIECE_RED, INITIAL_RED, &m) == -1);
+  EXPECT(m.src == -1 && m.dst == -1);
+  EXPECT(cc_solo_distance(PIECE_GREEN, INITIAL_RED, NULL) == 0);
+  int start[] = {0, 1, 3, 10, 11, 13, 18, 21, 28, 36};
+  uint128_t red = 0;
+  for (int i = 0; i < 10; i++) {
+    red |= MASK_AT(start[i]);
+  }
+  for (int d = 5; d > 0; d--) {
+    struct move_t green;
+    EXPECT(cc_solo_distance(PIECE_RED, red, &m) == d);
+    EXPECT(cc_solo_distance(PIECE_GREEN, map_bits(red, rot_sq), &green) == d);
+    EXPECT(m.src == 80 - green.src && m.dst == 80 - green.dst);
+    game.board = (struct board_t){.red = red};
+    EXPECT(game_is_move_valid(&game, &m));
+    if (!game_is_move_valid(&game, &m)) {
+      return;
+    }
+    red ^= MASK_AT(m.src) ^ MASK_AT(m.dst);
+  }
+  EXPECT(red == INITIAL_GREEN);
+  EXPECT(cc_solo_distance(PIECE_RED, red, &m) == 0 && m.src == -1);
+
+  /* Same last marble, different hole. Green can finish next turn. */
+  game.board.green = (INITIAL_RED ^ MASK_AT(77)) | MASK_AT(76);
+  for (int hole = 10; hole <= 27; hole += 17) {
+    game.board.red = (INITIAL_GREEN ^ MASK_AT(hole)) | MASK_AT(12);
+    game_hash(&game);
+    EXPECT(cc_separated(&game.board));
+    EXPECT(cc_solo_distance(PIECE_RED, game.board.red, NULL) == (hole == 10 ? 1 : 2));
+    int f[EVAL_FEATURE_COUNT];
+    cc_eval_features(&game.board, PIECE_RED, f, NULL);
+    EXPECT(f[EVAL_FT_ENTRIES] == (hole == 10));
+    EXPECT(f[EVAL_FT_PARITY] == (hole == 27));
+    EXPECT(f[EVAL_FT_DETOUR] == (hole == 10 ? 0 : 2));
+    int leaf = alpha_beta_search(&game, 0, SCORE_MIN, SCORE_MAX, NULL, 0);
+    EXPECT(abs(leaf) < SCORE_WIN - MAX_PLY);
+    EXPECT(hole == 10 ? leaf > 0 : leaf < 0);
+    struct search_limits_t lim = {.threads = 1, .max_depth = 2};
+    int score = think(&game, &m, &lim, NULL);
+    EXPECT(score == (hole == 10 ? SCORE_WIN - 1 : -SCORE_WIN + 2));
+    EXPECT(game_is_move_valid(&game, &m));
+  }
+  setup_mate_in_one(&game);
+  EXPECT(!cc_separated(&game.board));
+  EXPECT(alpha_beta_search(&game, 0, SCORE_MIN, SCORE_MAX, NULL, 0) == game_evaluate(&game));
+}
+
 static int side_score_gap(const struct game_t *game) {
   int red = 0;
   int green = 0;
@@ -891,6 +1104,7 @@ int main(void) {
   test_random_walk();
   test_tt_safety();
   test_timeout_and_repetition();
+  test_eval_isolation();
   test_prune_policy();
   test_endgame_win();
   test_tt_persists_across_moves();
@@ -903,6 +1117,8 @@ int main(void) {
   test_lockless_tt_hammer();
   test_parallel_node_gain();
   test_eval_features();
+  test_fast_features();
+  test_solo_table();
   test_side_scores();
   test_baseline_legal();
   if (failures == 0) {

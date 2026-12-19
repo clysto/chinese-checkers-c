@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="title desc">
+  <title id="title">口袋跳棋</title>
+  <desc id="desc">菱形棋盘上，红棋沿金色弧线跃过绿棋，顶端是一枚金色王冠。</desc>
+  <defs>
+    <radialGradient id="felt" cx=".25" cy=".12" r="1.05">
+      <stop stop-color="#177777"/>
+      <stop offset=".65" stop-color="#094747"/>
+      <stop offset="1" stop-color="#062d35"/>
+    </radialGradient>
+    <linearGradient id="ivory" x2=".2" y2="1">
+      <stop stop-color="#fffdf0"/>
+      <stop offset="1" stop-color="#ffe6b7"/>
+    </linearGradient>
+    <linearGradient id="edge">
+      <stop stop-color="#e7a551"/>
+      <stop offset=".47" stop-color="#ffcd76"/>
+      <stop offset=".53" stop-color="#dc8d40"/>
+      <stop offset="1" stop-color="#b86a36"/>
+    </linearGradient>
+    <linearGradient id="well" x2="0" y2="1">
+      <stop stop-color="#81542f"/>
+      <stop offset=".43" stop-color="#be8850"/>
+      <stop offset="1" stop-color="#eabe80"/>
+    </linearGradient>
+    <linearGradient id="gold" x1=".25" y1="0" x2=".68" y2="1">
+      <stop stop-color="#fff29a"/>
+      <stop offset=".48" stop-color="#ffca43"/>
+      <stop offset="1" stop-color="#f69117"/>
+    </linearGradient>
+    <radialGradient id="jade" cx=".31" cy=".23" r=".8">
+      <stop stop-color="#6efcc4"/>
+      <stop offset=".42" stop-color="#13c392"/>
+      <stop offset=".84" stop-color="#008372"/>
+      <stop offset="1" stop-color="#035455"/>
+    </radialGradient>
+    <radialGradient id="cinnabar" cx=".3" cy=".24" r=".8">
+      <stop stop-color="#ff9c6b"/>
+      <stop offset=".45" stop-color="#ff5641"/>
+      <stop offset=".82" stop-color="#ea302a"/>
+      <stop offset="1" stop-color="#b81928"/>
+    </radialGradient>
+    <radialGradient id="shadow">
+      <stop stop-color="#522c17" stop-opacity=".55"/>
+      <stop offset="1" stop-color="#713111" stop-opacity="0"/>
+    </radialGradient>
+    <path id="board" d="M235 173Q256 160 277 173L462 287Q486 302 462 317L277 431Q256 444 235 431L50 317Q26 302 50 287Z"/>
+    <g id="socket">
+      <ellipse cy="3" rx="25" ry="16" fill="#fffff3"/>
+      <ellipse rx="25" ry="15" fill="url(#well)"/>
+    </g>
+    <path id="shine" d="M-48-33Q-38-49-18-54" stroke="white" stroke-width="16"
+          stroke-linecap="round" stroke-opacity=".86" fill="none"/>
+    <path id="star" d="M0-20Q3-3 18 0Q3 3 0 20Q-3 3-18 0Q-3-3 0-20Z" fill="#fff1a2"/>
+  </defs>
+
+  <path fill="url(#felt)" d="M0 0H512V512H0Z"/>
+
+  <!-- The lowered copy gives the board a bevel without an SVG filter. -->
+  <use xlink:href="#board" y="31" fill="#002331" opacity=".42"/>
+  <use xlink:href="#board" y="19" fill="url(#edge)"/>
+  <path fill="url(#edge)" d="M38 302H474V321H38Z"/>
+  <use xlink:href="#board" fill="url(#ivory)"/>
+  <path fill="none" stroke="#d4ab6a" stroke-width="6" stroke-linejoin="round" opacity=".6"
+        d="M106 302L256 210L406 302L256 394ZM106 302H406M181 256H331L181 348H331L181 256"/>
+  <g>
+    <use xlink:href="#socket" x="256" y="210"/>
+    <use xlink:href="#socket" x="181" y="256"/>
+    <use xlink:href="#socket" x="331" y="256"/>
+    <use xlink:href="#socket" x="106" y="302"/>
+    <use xlink:href="#socket" x="256" y="302"/>
+    <use xlink:href="#socket" x="406" y="302"/>
+    <use xlink:href="#socket" x="181" y="348"/>
+    <use xlink:href="#socket" x="331" y="348"/>
+    <use xlink:href="#socket" x="256" y="394"/>
+  </g>
+
+  <!-- The jump rises from the leftmost hole and passes behind both marbles. -->
+  <path fill="url(#gold)" d="M104 304C58 170 165 66 299 116L276 166C171 109 89 193 104 304Z"/>
+  <use xlink:href="#star" x="136" y="108"/>
+  <use xlink:href="#star" transform="translate(98 145) scale(.48)"/>
+  <ellipse cx="201" cy="347" rx="106" ry="33" fill="url(#shadow)"/>
+  <ellipse cx="338" cy="295" rx="81" ry="28" fill="url(#shadow)" opacity=".75"/>
+  <g transform="translate(183 281)">
+    <circle r="76" fill="url(#jade)"/>
+    <use xlink:href="#shine"/>
+    <path d="M-39 54Q19 85 58 31Q27 91-39 54" fill="#48eeb3" opacity=".6"/>
+  </g>
+  <g transform="translate(319 185)">
+    <circle r="86" fill="url(#cinnabar)"/>
+    <use xlink:href="#shine" transform="scale(1.16)"/>
+    <path d="M-42 61Q19 94 65 36Q29 101-42 61" fill="#ffac56" opacity=".75"/>
+  </g>
+
+  <!-- Three soft points follow the curve of the red marble. -->
+  <g transform="translate(339 82) rotate(14)">
+    <path fill="url(#gold)" d="M-47 17L-59-20Q-62-31-51-26L-27-15Q-23-13-20-17L-6-36Q0-44 6-36L20-17Q23-13 27-15L51-26Q62-31 59-20L47 17Q46 21 40 19Q0 3-40 19Q-46 21-47 17Z"/>
+  </g>
+</svg>

@@ -1,0 +1,2 @@
+<canvas id="board" type="2d" style="width: 100vw; height: 100vh; display: block"
+        bindtouchstart="touchBoard" />

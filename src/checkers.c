@@ -6,6 +6,7 @@
 #include <stdlib.h>
 
 #include "constants.h"
+#include "endgame.h"
 
 uint64_t _zobrist[81][3];
 uint64_t _zobrist_color;
@@ -76,6 +77,9 @@ const int SCORE_TABLE[81] = {
     10, 10, 12, 20, 31, 36, 38, 40, 42,  // 8
 };
 
+static uint128_t forward_mask[2][81];
+static uint128_t parity_mask[4];
+static int goal_parity[2][4];
 static int neigh[81][8];
 static int neigh_n[81];
 static int hex_dist[81][81];
@@ -89,6 +93,14 @@ static atomic_int geometry_state = 0;
 
 static void init_geometry_tables(void) {
   for (int s = 0; s < 81; s++) {
+    parity_mask[2 * ((s / 9) & 1) + ((s % 9) & 1)] |= MASK_AT(s);
+    for (int dst = 0; dst < 81; dst++) {
+      for (int c = 0; c < 2; c++) {
+        if (forward_distance(c, s, dst) > 0) {
+          forward_mask[c][s] |= MASK_AT(dst);
+        }
+      }
+    }
     uint128_t adj = ADJ_POSITIONS[s];
     neigh_n[s] = 0;
     while (adj && neigh_n[s] < 8) {
@@ -132,6 +144,7 @@ static void init_geometry_tables(void) {
 
   for (int c = 0; c < 2; c++) {
     for (int d = 0; d < 4; d++) {
+      goal_parity[c][d] = popcount_u128(goal_masks[c] & parity_mask[d]);
       goal_layer_n[c][d] = 0;
     }
     for (int p = 0; p < 81; p++) {
@@ -208,6 +221,7 @@ void init_zobrist(void) {
     _zobrist[i][2] = rand64();
   }
   init_geometry();
+  cc_init_endgame();
   atomic_store_explicit(&ready, 2, memory_order_release);
 }
 
@@ -234,6 +248,24 @@ uint64_t game_hash(struct game_t *game) {
   return hash;
 }
 
+/* Each landing is expanded exactly once. Jump paths preserve both
+ * coordinate parities, so the source cannot serve as a bridge. */
+static inline uint128_t destinations(uint128_t all, int src) {
+  uint128_t frontier = MASK_AT(src);
+  uint128_t visited = 0;
+  while (frontier) {
+    visited |= frontier;
+    uint128_t jumps = 0;
+    while (frontier) {
+      int dst = pop_lsb(&frontier);
+      uint128_t adj = ADJ_POSITIONS[dst] & all;
+      jumps |= JUMP_POSITIONS[dst][hash_adj(dst, adj)];
+    }
+    frontier = jumps & BOARD_MASK & ~(all | visited);
+  }
+  return (visited | ADJ_POSITIONS[src]) & ~all & ~MASK_AT(src);
+}
+
 int gen_moves(const struct board_t *board, uint128_t from, struct move_t *moves,
               int max_moves) {
   int len = 0;
@@ -245,26 +277,7 @@ int gen_moves(const struct board_t *board, uint128_t from, struct move_t *moves,
       continue;
     }
 
-    uint128_t to = ADJ_POSITIONS[src] & ~all & BOARD_MASK;
-    uint128_t jump_to = 0;
-    uint128_t prev = MASK_AT(src);
-    while ((prev | jump_to) != jump_to) {
-      jump_to |= prev;
-      uint128_t jumps = 0;
-      uint128_t iter = prev;
-      while (iter) {
-        int dst = pop_lsb(&iter);
-        if (dst < 0 || dst >= 81) {
-          continue;
-        }
-        uint128_t adj = ADJ_POSITIONS[dst] & all;
-        jumps |= JUMP_POSITIONS[dst][hash_adj(dst, adj)] & BOARD_MASK;
-      }
-      prev = jumps & ~all;
-    }
-    jump_to &= ~MASK_AT(src);
-    to |= jump_to;
-
+    uint128_t to = destinations(all, src);
     while (to && len < max_moves) {
       int dst = pop_lsb(&to);
       if (dst < 0 || dst >= 81) {
@@ -295,26 +308,7 @@ bool game_is_move_valid(struct game_t *game, struct move_t *move) {
     return true;
   }
 
-  uint128_t jump_to = 0;
-  uint128_t prev = MASK_AT(move->src);
-  while ((prev | jump_to) != jump_to) {
-    jump_to |= prev;
-    uint128_t jumps = 0;
-    uint128_t iter = prev;
-    while (iter) {
-      int to = pop_lsb(&iter);
-      if (to < 0 || to >= 81) {
-        continue;
-      }
-      uint128_t adj = ADJ_POSITIONS[to] & all;
-      jumps |= JUMP_POSITIONS[to][hash_adj(to, adj)] & BOARD_MASK;
-      if (jumps & MASK_AT(move->dst)) {
-        return true;
-      }
-    }
-    prev = jumps & ~all;
-  }
-  return false;
+  return (destinations(all, move->src) & MASK_AT(move->dst)) != 0;
 }
 
 void game_apply_move(struct game_t *game, struct move_t *move) {
@@ -418,9 +412,9 @@ const int EVAL_W_EG_INIT[EVAL_FEATURE_COUNT] = {EVAL_W_EG_INIT_LIST};
 
 /* Tapered eval. Piece-square weights stay on the classic 3 * SCORE_TABLE
  * prior: letting Texel move all 90 of them lowered held-out loss and then
- * lost full games. The tuned terms are the tapered scalars (mobility, the
- * two lagging marbles, goal and home occupancy, friendly contacts, total
- * progress, and side to move). Phase is total steps traveled, 0 at the
+ * lost full games. The tuned scalars include mobility, lag, parity,
+ * camp access and the detour to fill the remaining goal squares.
+ * Phase is total steps traveled, 0 at the
  * start and EVAL_PHASE_MAX once both sides are deep in the ending.
  * (r, c) and (c, r) share one piece-square id, enumerated with r <= c. */
 static const int8_t SYM_ID[81] = {
@@ -437,8 +431,42 @@ int cc_sym_id(int square) {
   return SYM_ID[square];
 }
 
-void cc_eval_features(const struct board_t *board, enum color_t color,
-                      int feat[EVAL_FEATURE_COUNT], int *progress) {
+/* Minimum total hex distance to distinct unfilled holes, minus the
+ * assignment-independent forward distance already scored by PROG.
+ * This measures sideways detours without a large step at four holes. */
+static int camp_detour(uint128_t outside, uint128_t holes, enum color_t color) {
+  int n = popcount_u128(holes);
+  if (!n || n > 4 || n != popcount_u128(outside)) {
+    return 0;
+  }
+  int src[4], dst[4], cost[16] = {0};
+  for (int i = 0; i < n; i++) {
+    src[i] = pop_lsb(&outside);
+    dst[i] = pop_lsb(&holes);
+  }
+  for (unsigned mask = 1; mask < (1u << n); mask++) {
+    int from = src[__builtin_popcount(mask) - 1];
+    cost[mask] = INT_MAX;
+    for (unsigned bits = mask; bits; bits &= bits - 1) {
+      int j = __builtin_ctz(bits);
+      int d = hex_dist[from][dst[j]] - forward_distance(color, from, dst[j]);
+      int candidate = cost[mask ^ (1u << j)] + d;
+      if (candidate < cost[mask]) {
+        cost[mask] = candidate;
+      }
+    }
+  }
+  return cost[(1u << n) - 1];
+}
+
+/* Tuning always requests the full vector. Search can skip zero-weight
+ * features, including ADVANCE, without changing the public feature API. */
+static inline bool need_feature(bool full, int id) {
+  return full || EVAL_W_MG[id] != 0 || EVAL_W_EG[id] != 0;
+}
+
+static inline void eval_features(const struct board_t *board, enum color_t color,
+                                 int feat[EVAL_FEATURE_COUNT], int *progress, bool full) {
   init_geometry();
   for (int i = 0; i < EVAL_FEATURE_COUNT; i++) {
     feat[i] = 0;
@@ -450,6 +478,12 @@ void cc_eval_features(const struct board_t *board, enum color_t color,
   int lag1 = -1;
   int lag2 = -1;
   int conn = 0;
+  uint128_t all = board->red | board->green;
+  uint128_t entries = 0;
+  int trail_jump = 0;
+  int stranded = 0;
+  bool need_advance = need_feature(full, EVAL_FT_ADVANCE);
+  bool need_trail = need_feature(full, EVAL_FT_TRAIL_JUMP);
   uint128_t pcs = mine;
   while (pcs) {
     int p = pop_lsb(&pcs);
@@ -460,6 +494,33 @@ void cc_eval_features(const struct board_t *board, enum color_t color,
     feat[SYM_ID[oriented]]++;
     prog += color == PIECE_GREEN ? BOARD_DISTANCES[p] : 16 - BOARD_DISTANCES[p];
     int dist = dist_goal[color][p];
+    uint128_t forward = destinations(all, p) & forward_mask[color][p];
+    feat[EVAL_FT_MOBILITY] += popcount_u128(forward);
+    if (dist > 0) {
+      entries |= forward & goal;
+    }
+    uint128_t jumps = forward & ~ADJ_POSITIONS[p];
+    if (dist >= 2 && !jumps) {
+      stranded++;
+    }
+    if (dist > lag1) {
+      trail_jump = 0;
+    }
+    bool trailing = need_trail && dist >= lag1 && dist > 0;
+    if (need_advance) {
+      feat[EVAL_FT_ADVANCE] += popcount_u128(forward & ADJ_POSITIONS[p]);
+    }
+    if (need_advance || trailing) {
+      while (jumps) {
+        int delta = forward_distance(color, p, pop_lsb(&jumps));
+        if (need_advance) {
+          feat[EVAL_FT_ADVANCE] += delta;
+        }
+        if (trailing && delta > trail_jump) {
+          trail_jump = delta;
+        }
+      }
+    }
     if (dist > lag1) {
       lag2 = lag1;
       lag1 = dist;
@@ -481,22 +542,30 @@ void cc_eval_features(const struct board_t *board, enum color_t color,
   feat[EVAL_FT_CONN] = conn >> 1;
   feat[EVAL_FT_PROG] = prog;
 
-  struct move_t buf[MAX_MOVES];
-  int moves_n = gen_moves(board, mine, buf, MAX_MOVES);
-  int forwards = 0;
-  int advance = 0;
-  for (int i = 0; i < moves_n; i++) {
-    int delta = forward_distance(color, buf[i].src, buf[i].dst);
-    if (delta > 0) {
-      forwards++;
-      advance += delta;
+  /* A jump never changes parity class. Every surplus marble requires
+   * at least one ordinary step before all four counts can match. */
+  if (need_feature(full, EVAL_FT_PARITY)) {
+    for (int i = 0; i < 4; i++) {
+      int excess = popcount_u128(mine & parity_mask[i]) - goal_parity[color][i];
+      if (excess > 0) {
+        feat[EVAL_FT_PARITY] += excess;
+      }
     }
   }
-  feat[EVAL_FT_MOBILITY] = forwards;
-  feat[EVAL_FT_ADVANCE] = advance;
+  if (need_feature(full, EVAL_FT_DETOUR)) {
+    feat[EVAL_FT_DETOUR] = camp_detour(mine & ~goal, goal & ~mine, color);
+  }
+  feat[EVAL_FT_ENTRIES] = popcount_u128(entries);
+  feat[EVAL_FT_TRAIL_JUMP] = trail_jump;
+  feat[EVAL_FT_STRANDED] = stranded;
   if (progress != NULL) {
     *progress = prog;
   }
+}
+
+void cc_eval_features(const struct board_t *board, enum color_t color,
+                      int feat[EVAL_FEATURE_COUNT], int *progress) {
+  eval_features(board, color, feat, progress, true);
 }
 
 static int tapered_phase(int red_prog, int green_prog) {
@@ -510,13 +579,14 @@ static int tapered_phase(int red_prog, int green_prog) {
   return ph;
 }
 
-void cc_eval_diff(const struct game_t *game, int diff[EVAL_FEATURE_COUNT], int *phase) {
+static inline void eval_diff(const struct game_t *game, int diff[EVAL_FEATURE_COUNT],
+                             int *phase, bool full) {
   int red[EVAL_FEATURE_COUNT];
   int green[EVAL_FEATURE_COUNT];
   int red_prog = 0;
   int green_prog = 0;
-  cc_eval_features(&game->board, PIECE_RED, red, &red_prog);
-  cc_eval_features(&game->board, PIECE_GREEN, green, &green_prog);
+  eval_features(&game->board, PIECE_RED, red, &red_prog, full);
+  eval_features(&game->board, PIECE_GREEN, green, &green_prog, full);
   for (int i = 0; i < EVAL_FEATURE_COUNT; i++) {
     diff[i] = red[i] - green[i];
   }
@@ -524,6 +594,10 @@ void cc_eval_diff(const struct game_t *game, int diff[EVAL_FEATURE_COUNT], int *
   if (phase != NULL) {
     *phase = tapered_phase(red_prog, green_prog);
   }
+}
+
+void cc_eval_diff(const struct game_t *game, int diff[EVAL_FEATURE_COUNT], int *phase) {
+  eval_diff(game, diff, phase, true);
 }
 
 void cc_eval_side_scores(const struct game_t *game, int *red_score, int *green_score) {
@@ -663,7 +737,7 @@ static int compute_tuned(struct game_t *game) {
   }
   int diff[EVAL_FEATURE_COUNT];
   int phase = 0;
-  cc_eval_diff(game, diff, &phase);
+  eval_diff(game, diff, &phase, false);
   int red_rel = cc_eval_combine(diff, phase, EVAL_W_MG, EVAL_W_EG);
   int stm = game->turn == PIECE_RED ? red_rel : -red_rel;
   return clamp_eval(stm);
@@ -704,6 +778,18 @@ int classic_evaluate(struct game_t *game) {
 
 int game_evaluate(struct game_t *game) {
   return eval_cached(game, compute_tuned, 0x7E3A11C0A11ULL);
+}
+
+bool game_threefold(const uint64_t *history, int len, uint64_t hash) {
+  int hits = 0;
+  if (history != NULL) {
+    for (int i = 0; i < len; i++) {
+      if (history[i] == hash && ++hits == 2) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 bool is_game_over(struct game_t *game) {

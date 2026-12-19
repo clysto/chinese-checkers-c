@@ -1,4 +1,5 @@
 #include "search.h"
+#include "endgame.h"
 
 #include <pthread.h>
 #include <stdlib.h>
@@ -15,7 +16,6 @@
 #define TT_SIZE (1 << TT_BITS)
 #define TT_MASK (TT_SIZE - 1)
 #define NULL_MOVE_R 3
-#define REP_CAP (256 + MAX_PLY)
 #define MATE_BOUND (SCORE_WIN - MAX_PLY * 4)
 #define MAX_SEARCH_THREADS 64
 #define NODE_BATCH 64
@@ -31,8 +31,13 @@ static atomic_int tt_generation = 0;
 struct sctx {
   struct move_t moves[MAX_PLY][MAX_MOVES];
   int rank[MAX_PLY][MAX_MOVES];
-  uint64_t rep[REP_CAP];
-  int rep_sp;
+  uint64_t path[MAX_PLY];
+  const uint64_t *history;
+  int history_len;
+  uint64_t possible_repeats[16];
+  uint64_t tt_salt;
+  bool use_endgame;
+  int (*eval)(struct game_t *);
   int64_t deadline_ms;
   uint64_t nodes;
   uint64_t max_nodes;
@@ -55,8 +60,6 @@ struct smp_shared {
   uint64_t max_nodes;
   int max_depth;
   atomic_bool *external_cancel;
-  const uint64_t *hist;
-  int hist_len;
   struct game_t root;
   pthread_mutex_t mu;
   int best_depth;
@@ -106,17 +109,10 @@ static int64_t now_ms(void) {
   return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-static int (*eval_fn)(struct game_t *) = NULL;
+static _Thread_local int (*eval_fn)(struct game_t *) = NULL;
 
 void search_set_evaluator(int (*fn)(struct game_t *)) {
   eval_fn = fn;
-}
-
-static int evaluate(struct game_t *game) {
-  if (eval_fn != NULL) {
-    return eval_fn(game);
-  }
-  return game_evaluate(game);
 }
 
 static int hardware_threads(void) {
@@ -280,7 +276,7 @@ void record_hash(uint64_t hash, int value, int depth, enum hash_flag_t flag, int
   }
   struct hash_entry_t again;
   if (slot_load(slot, &again) && again.key == hash && again.generation == generation &&
-      again.depth > depth && again.depth >= cur.depth) {
+      again.depth > depth && (!have || again.depth >= cur.depth)) {
     return;
   }
   struct move_t stored = {-1, -1};
@@ -466,13 +462,17 @@ static bool limits_hit(struct worker *w) {
   return false;
 }
 
-static bool is_repetition(const struct sctx *ctx, uint64_t hash) {
-  for (int i = ctx->rep_sp - 1; i >= 0; i--) {
-    if (ctx->rep[i] == hash) {
+static bool is_repetition(const struct sctx *ctx, uint64_t hash, int ply) {
+  /* Break cycles in a variation. A historical position seen only once is
+   * still playable. Check the full hashes on every filter hit. */
+  for (int i = ply - 2; i >= 0; i -= 2) {
+    if (ctx->path[i] == hash) {
       return true;
     }
   }
-  return false;
+  uint64_t bit = UINT64_C(1) << (hash & 63);
+  return (ctx->possible_repeats[(hash >> 6) & 15] & bit) &&
+         game_threefold(ctx->history, ctx->history_len, hash);
 }
 
 static bool terminal_score(const struct game_t *game, int ply, int *out) {
@@ -517,8 +517,8 @@ static bool zugzwang_risk(const struct game_t *game) {
   if (own_goal >= 5 || opp_goal >= 5) {
     return true;
   }
-  int near = nearest_goal_dist(game, me);
-  if (near <= 2 && own_goal >= 2) {
+  int nearest = nearest_goal_dist(game, me);
+  if (nearest <= 2 && own_goal >= 2) {
     return true;
   }
   return false;
@@ -647,8 +647,27 @@ static bool tt_move_from(const struct hash_entry_t *entry, struct game_t *game, 
   return true;
 }
 
+/* Solo distances are exact only without the opponent. Use them to
+ * guide the horizon and ordering, never to declare a two-player win. */
+static int evaluate_leaf(const struct sctx *ctx, struct game_t *game) {
+  int score = ctx->eval(game);
+  if (!ctx->use_endgame || !cc_separated(&game->board)) {
+    return score;
+  }
+  int red = cc_solo_distance(PIECE_RED, game->board.red, NULL);
+  int green = cc_solo_distance(PIECE_GREEN, game->board.green, NULL);
+  if (red < 0 && green < 0) {
+    return score;
+  }
+  int r = red < 0 ? SOLO_MAX_MOVES + 1 : red;
+  int g = green < 0 ? SOLO_MAX_MOVES + 1 : green;
+  int lead = game->turn == PIECE_RED ? g - r : r - g;
+  return score + 64 * lead + (red >= 0 && green >= 0 ? 24 : 0);
+}
+
 static int search_moves(struct worker *w, struct game_t *game, int depth, int alpha, int beta,
-                        int ply, bool pv, bool do_null, struct move_t *pv_move);
+                        int ply, bool pv, bool do_null, struct move_t *pv_move,
+                        struct move_t ttmove);
 
 static int negamax(struct worker *w, struct game_t *game, int depth, int alpha, int beta, int ply,
                    bool pv, bool do_null, struct move_t *pv_move) {
@@ -662,57 +681,47 @@ static int negamax(struct worker *w, struct game_t *game, int depth, int alpha, 
   if (ply > ctx->seldepth) {
     ctx->seldepth = ply;
   }
-  if (ply >= MAX_PLY - 1) {
-    return evaluate(game);
-  }
-  if (is_repetition(ctx, game->hash)) {
-    return 0;
-  }
   int terminal = 0;
   if (terminal_score(game, ply, &terminal)) {
     return terminal;
   }
+  if (is_repetition(ctx, game->hash, ply)) {
+    return 0;
+  }
+  if (ply >= MAX_PLY - 1) {
+    return evaluate_leaf(ctx, game);
+  }
 
   struct hash_entry_t entry;
-  bool have_entry = tt_read(game->hash, &entry);
+  bool have_entry = tt_read(game->hash ^ ctx->tt_salt, &entry);
   ctx->tt_probes++;
   if (have_entry) {
     ctx->tt_hits++;
   }
-  struct move_t ttmove = {-1, -1};
-  bool have_tt = have_entry && tt_move_from(&entry, game, &ttmove);
   int cutoff = 0;
   if (have_entry && tt_is_cutoff(&entry, depth, alpha, beta, ply, &cutoff)) {
     ctx->tt_cutoffs++;
-    if (pv_move != NULL && have_tt) {
-      *pv_move = ttmove;
+    if (pv_move != NULL) {
+      tt_move_from(&entry, game, pv_move);
     }
     return cutoff;
   }
   if (depth <= 0) {
-    return evaluate(game);
+    return evaluate_leaf(ctx, game);
   }
 
-  bool pushed = false;
-  if (ctx->rep_sp < REP_CAP) {
-    ctx->rep[ctx->rep_sp++] = game->hash;
-    pushed = true;
-  }
-  int score = search_moves(w, game, depth, alpha, beta, ply, pv, do_null, pv_move);
-  if (pushed) {
-    ctx->rep_sp--;
-  }
-  return score;
+  ctx->path[ply] = game->hash;
+  struct move_t ttmove = have_entry ? entry.best : (struct move_t){-1, -1};
+  return search_moves(w, game, depth, alpha, beta, ply, pv, do_null, pv_move, ttmove);
 }
 
 static int search_moves(struct worker *w, struct game_t *game, int depth, int alpha, int beta,
-                        int ply, bool pv, bool do_null, struct move_t *pv_move) {
+                        int ply, bool pv, bool do_null, struct move_t *pv_move,
+                        struct move_t ttmove) {
   struct sctx *ctx = &w->ctx;
   enum color_t color = game->turn;
   int own_goal = cc_goal_count(&game->board, color);
-  bool risky = zugzwang_risk(game);
-
-  if (do_null && !pv && !risky && depth >= 4) {
+  if (do_null && !pv && depth >= 4 && !zugzwang_risk(game)) {
     game_apply_null_move(game);
     int child = negamax(w, game, depth - 1 - NULL_MOVE_R, -beta, -beta + 1, ply + 1, false, false,
                         NULL);
@@ -722,43 +731,14 @@ static int search_moves(struct worker *w, struct game_t *game, int depth, int al
     }
     int nscore = -child;
     if (nscore >= beta) {
-      if (risky || own_goal >= 6) {
-        int saved_sp = ctx->rep_sp;
-        if (saved_sp > 0) {
-          ctx->rep_sp--;
-        }
-        int verified =
-            negamax(w, game, depth - 1 - NULL_MOVE_R, beta - 1, beta, ply, false, false, NULL);
-        ctx->rep_sp = saved_sp;
-        if (verified == SCORE_NAN || ctx->aborted || ctx->halt_reason != 0) {
-          return SCORE_NAN;
-        }
-        if (verified >= beta) {
-          return beta;
-        }
-      } else {
-        return beta;
-      }
+      return beta;
     }
   }
 
-  struct hash_entry_t entry;
-  bool have_entry = tt_read(game->hash, &entry);
-  ctx->tt_probes++;
-  if (have_entry) {
-    ctx->tt_hits++;
-  }
-  struct move_t ttmove = {-1, -1};
-  bool have_tt = have_entry && tt_move_from(&entry, game, &ttmove);
-  struct move_t k0 = (ply >= 0 && ply < MAX_PLY) ? w->killers[ply][0] : (struct move_t){-1, -1};
-  struct move_t k1 = (ply >= 0 && ply < MAX_PLY) ? w->killers[ply][1] : (struct move_t){-1, -1};
-  if (k0.src >= 0 && !game_is_move_valid(game, &k0)) {
-    k0 = (struct move_t){-1, -1};
-  }
-  if (k1.src >= 0 && !game_is_move_valid(game, &k1)) {
-    k1 = (struct move_t){-1, -1};
-  }
-
+  /* Ordering hints are compared only with generated legal moves. */
+  bool have_tt = ttmove.src >= 0;
+  struct move_t k0 = w->killers[ply][0];
+  struct move_t k1 = w->killers[ply][1];
   uint128_t from = color == PIECE_RED ? game->board.red : game->board.green;
   int n = gen_moves(&game->board, from, ctx->moves[ply], MAX_MOVES);
   for (int i = 0; i < n; i++) {
@@ -822,7 +802,7 @@ static int search_moves(struct worker *w, struct game_t *game, int depth, int al
         remember_killer(w, ply, move);
         remember_history(w, color, move, depth);
         if (!ctx->aborted) {
-          record_hash(game->hash, beta, depth, HASH_BETA, ply, &move);
+          record_hash(game->hash ^ ctx->tt_salt, beta, depth, HASH_BETA, ply, &move);
         }
         return beta;
       }
@@ -836,7 +816,7 @@ static int search_moves(struct worker *w, struct game_t *game, int depth, int al
     struct move_t store = best;
     const struct move_t *store_ptr = best.src >= 0 ? &store : (have_tt ? &ttmove : NULL);
     enum hash_flag_t flag = (best.src >= 0 && alpha > alpha_orig) ? HASH_EXACT : HASH_ALPHA;
-    record_hash(game->hash, alpha, depth, flag, ply, store_ptr);
+    record_hash(game->hash ^ ctx->tt_salt, alpha, depth, flag, ply, store_ptr);
   }
   return alpha;
 }
@@ -854,10 +834,6 @@ static int root_search(struct worker *w, struct game_t *game, int depth, int alp
   if (!begin_node(w)) {
     return SCORE_NAN;
   }
-  if (is_repetition(ctx, game->hash)) {
-    *status = ROOT_OK;
-    return 0;
-  }
   int terminal = 0;
   if (terminal_score(game, 0, &terminal)) {
     *status = ROOT_OK;
@@ -866,10 +842,14 @@ static int root_search(struct worker *w, struct game_t *game, int depth, int alp
 
   enum color_t color = game->turn;
   struct hash_entry_t entry;
-  bool have_entry = tt_read(game->hash, &entry);
+  bool have_entry = tt_read(game->hash ^ ctx->tt_salt, &entry);
   struct move_t ttmove = {-1, -1};
   if (have_entry) {
     tt_move_from(&entry, game, &ttmove);
+  }
+  if (ttmove.src < 0 && ctx->use_endgame && cc_separated(&game->board)) {
+    uint128_t mine = color == PIECE_RED ? game->board.red : game->board.green;
+    cc_solo_distance(color, mine, &ttmove);
   }
   struct move_t k0 = w->killers[0][0];
   struct move_t k1 = w->killers[0][1];
@@ -899,11 +879,7 @@ static int root_search(struct worker *w, struct game_t *game, int depth, int alp
     return 0;
   }
 
-  bool pushed = false;
-  if (ctx->rep_sp < REP_CAP) {
-    ctx->rep[ctx->rep_sp++] = game->hash;
-    pushed = true;
-  }
+  ctx->path[0] = game->hash;
 
   int alpha_orig = alpha;
   int best_score = SCORE_MIN;
@@ -943,15 +919,11 @@ static int root_search(struct worker *w, struct game_t *game, int depth, int alp
       if (score >= beta) {
         remember_killer(w, 0, move);
         remember_history(w, color, move, depth);
-        record_hash(game->hash, beta, depth, HASH_BETA, 0, &move);
+        record_hash(game->hash ^ ctx->tt_salt, beta, depth, HASH_BETA, 0, &move);
         cut = true;
         break;
       }
     }
-  }
-
-  if (pushed) {
-    ctx->rep_sp--;
   }
 
   if (completed == 0) {
@@ -962,7 +934,7 @@ static int root_search(struct worker *w, struct game_t *game, int depth, int alp
     if (!cut && !ctx->aborted && ctx->halt_reason == 0) {
       enum hash_flag_t flag = (best_score > alpha_orig) ? HASH_EXACT : HASH_ALPHA;
       int store_score = (flag == HASH_EXACT) ? best_score : alpha_orig;
-      record_hash(game->hash, store_score, depth, flag, 0, &best);
+      record_hash(game->hash ^ ctx->tt_salt, store_score, depth, flag, 0, &best);
     }
     *status = ROOT_OK;
     return cut ? beta : best_score;
@@ -975,22 +947,42 @@ static int root_search(struct worker *w, struct game_t *game, int depth, int alp
   return best_score;
 }
 
-static void load_hist_ctx(struct sctx *ctx, const uint64_t *hist, int len) {
-  ctx->rep_sp = 0;
-  if (hist == NULL || len <= 0) {
+static void prepare_context(struct sctx *ctx, const struct search_limits_t *limits) {
+  ctx->eval = eval_fn ? eval_fn : game_evaluate;
+  ctx->tt_salt = limits ? limits->tt_salt : 0;
+  ctx->use_endgame = !limits || !limits->disable_endgame;
+  if (!ctx->use_endgame) {
+    ctx->tt_salt ^= UINT64_C(0x3c6ef372fe94f82b);
+  }
+  if (ctx->eval == classic_evaluate) {
+    ctx->tt_salt ^= UINT64_C(0x243f6a8885a308d3);
+  } else if (ctx->eval != game_evaluate) {
+    ctx->tt_salt ^= (uint64_t)(uintptr_t)ctx->eval * UINT64_C(0x9e3779b97f4a7c15);
+  }
+  if (!limits || !limits->history || limits->history_len <= 0) {
     return;
   }
-  if (len > 256) {
-    len = 256;
-  }
-  for (int i = 0; i < len; i++) {
-    ctx->rep[ctx->rep_sp++] = hist[i];
+  ctx->history = limits->history;
+  ctx->history_len = limits->history_len;
+  uint64_t seen[16] = {0};
+  for (int i = 0; i < ctx->history_len; i++) {
+    uint64_t h = ctx->history[i];
+    unsigned slot = (h >> 6) & 15;
+    uint64_t bit = UINT64_C(1) << (h & 63);
+    /* A second occurrence changes the set of draws reachable from a
+     * cached ancestor. Isolate its scores as well as checking the leaf. */
+    if ((seen[slot] & bit) && game_threefold(ctx->history, i + 1, h)) {
+      ctx->possible_repeats[slot] |= bit;
+      ctx->tt_salt += (h ^ UINT64_C(0x6a09e667f3bcc909)) * UINT64_C(0x9e3779b97f4a7c15);
+    }
+    seen[slot] |= bit;
   }
 }
 
 static void prepare_worker(struct worker *w, const struct search_limits_t *limits) {
   memset(w, 0, sizeof(*w));
   bind_tls(w);
+  prepare_context(&w->ctx, limits);
   if (limits != NULL) {
     if (limits->time_ms < 0) {
       w->ctx.deadline_ms = 1;
@@ -999,7 +991,6 @@ static void prepare_worker(struct worker *w, const struct search_limits_t *limit
     }
     w->ctx.max_nodes = limits->max_nodes;
     w->ctx.cancel = limits->cancel;
-    load_hist_ctx(&w->ctx, limits->history, limits->history_len);
   }
   clear_killer_moves();
 }
@@ -1280,8 +1271,6 @@ static int think_smp(struct game_t *game, struct move_t *best_move, const struct
     }
     shared.max_nodes = limits->max_nodes;
     shared.external_cancel = limits->cancel;
-    shared.hist = limits->history;
-    shared.hist_len = limits->history_len;
   }
   if (pthread_mutex_init(&shared.mu, NULL) != 0) {
     return think_single(game, best_move, limits, info);
@@ -1313,7 +1302,7 @@ static int think_smp(struct game_t *game, struct move_t *best_move, const struct
     bundle->w.ctx.deadline_ms = shared.deadline_ms;
     bundle->w.ctx.max_nodes = shared.max_nodes;
     bundle->w.ctx.cancel = shared.external_cancel;
-    load_hist_ctx(&bundle->w.ctx, shared.hist, shared.hist_len);
+    prepare_context(&bundle->w.ctx, limits);
     if (pthread_create(&bundle->thread, NULL, helper_entry, bundle) == 0) {
       bundle->started = 1;
     }
@@ -1379,6 +1368,17 @@ static int think_smp(struct game_t *game, struct move_t *best_move, const struct
 
 int think(struct game_t *game, struct move_t *best_move, const struct search_limits_t *limits,
           struct search_info_t *info) {
+  int terminal = 0;
+  if (terminal_score(game, 0, &terminal) ||
+      (limits && game_threefold(limits->history, limits->history_len, game->hash))) {
+    if (best_move) {
+      *best_move = (struct move_t){-1, -1};
+    }
+    if (info) {
+      *info = (struct search_info_t){.score = terminal};
+    }
+    return terminal;
+  }
   int requested = limits != NULL ? limits->threads : 0;
   int nthreads = search_resolve_threads(requested);
   if (nthreads <= 1) {
@@ -1400,7 +1400,8 @@ int alpha_beta_search(struct game_t *game, int depth, int alpha, int beta, struc
   limits.threads = 1;
   prepare_worker(&worker, &limits);
   if (depth < 1) {
-    return evaluate(game);
+    int terminal;
+    return terminal_score(game, 0, &terminal) ? terminal : evaluate_leaf(&worker.ctx, game);
   }
   struct move_t pv = {-1, -1};
   int score = negamax(&worker, game, depth, alpha, beta, 0, true, true, &pv);

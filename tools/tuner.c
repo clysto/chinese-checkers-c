@@ -77,16 +77,6 @@ static uint64_t rng_next(uint64_t *state) {
   return *state;
 }
 
-static int repetitions(const uint64_t *hist, int n, uint64_t hash) {
-  int count = 0;
-  for (int i = 0; i < n; i++) {
-    if (hist[i] == hash) {
-      count++;
-    }
-  }
-  return count;
-}
-
 static int pick_opening(struct game_t *game, uint64_t *rng, struct move_t *out) {
   struct move_t buf[MAX_MOVES];
   struct move_t keep[MAX_MOVES];
@@ -164,7 +154,7 @@ static int play_one(int game_id, int nodes, uint64_t seed, struct rec *out, int 
   int searched = 0;
 
   while (ply < GEN_PLIES && !is_game_over(&game)) {
-    if (repetitions(hist, hist_len, game.hash) >= 2) {
+    if (game_threefold(hist, hist_len, game.hash)) {
       how = 2;
       break;
     }
@@ -832,6 +822,11 @@ static int write_header(const char *path, const int *mg, const int *eg, const ch
   fprintf(out, "#define EVAL_FT_CONN %d\n", EVAL_FT_CONN);
   fprintf(out, "#define EVAL_FT_PROG %d\n", EVAL_FT_PROG);
   fprintf(out, "#define EVAL_FT_TEMPO %d\n", EVAL_FT_TEMPO);
+  fprintf(out, "#define EVAL_FT_PARITY %d\n", EVAL_FT_PARITY);
+  fprintf(out, "#define EVAL_FT_DETOUR %d\n", EVAL_FT_DETOUR);
+  fprintf(out, "#define EVAL_FT_ENTRIES %d\n", EVAL_FT_ENTRIES);
+  fprintf(out, "#define EVAL_FT_TRAIL_JUMP %d\n", EVAL_FT_TRAIL_JUMP);
+  fprintf(out, "#define EVAL_FT_STRANDED %d\n", EVAL_FT_STRANDED);
   fprintf(out, "#define EVAL_FEATURE_COUNT %d\n", EVAL_FEATURE_COUNT);
   fprintf(out, "#define EVAL_PHASE_MAX %d\n\n", EVAL_PHASE_MAX);
   write_list(out, "EVAL_W_MG_INIT_LIST", EVAL_W_MG_INIT);
@@ -850,9 +845,12 @@ static int write_header(const char *path, const int *mg, const int *eg, const ch
 
 static void report_scalars(const int *mg, const int *eg, const int *base_mg, const int *base_eg) {
   static const char *names[] = {"mobility", "advance", "lag1", "lag2", "goal",
-                                "home",    "conn",    "prog", "tempo"};
+                                "home", "conn", "prog", "tempo", "parity",
+                                "detour", "entries", "trailJump", "stranded"};
+  _Static_assert(sizeof(names) / sizeof(names[0]) == EVAL_FEATURE_COUNT - EVAL_FT_MOBILITY,
+                 "missing feature name");
   printf("Scalar weights (mg/eg), delta from this run's start:\n");
-  for (int i = 0; i < 9; i++) {
+  for (int i = 0; i < EVAL_FEATURE_COUNT - EVAL_FT_MOBILITY; i++) {
     int id = EVAL_FT_MOBILITY + i;
     printf("  %-8s  mg %4d (%+d)  eg %4d (%+d)\n", names[i], mg[id], mg[id] - base_mg[id], eg[id],
            eg[id] - base_eg[id]);
@@ -1024,7 +1022,7 @@ static int tune_cmd(int argc, char **argv) {
     trial->lambda = lambdas[t];
     recompute_acc(samples, n, trial->mg, trial->eg, mg_acc, eg_acc);
     trial->k = fit_k(samples, n, mg_acc, eg_acc);
-    int scalar_begin = freeze_pst ? EVAL_PST_COUNT : EVAL_PST_COUNT;
+    int scalar_begin = EVAL_PST_COUNT;
     for (int pass = 0; pass < 4; pass++) {
       int moved = optimize_range(samples, n, trial->mg, trial->eg, mg_acc, eg_acc, anchor_mg,
                                  anchor_eg, &trial->k, trial->lambda, scalar_begin,
@@ -1079,8 +1077,8 @@ static int tune_cmd(int argc, char **argv) {
   report_scalars(best->mg, best->eg, anchor_mg, anchor_eg);
   char meta[256];
   snprintf(meta, sizeof(meta),
-           "K %.6f  train_mse %.6f  val_mse %.6f  lambda %.1e  samples %d  games %d  seed %llu",
-           best->k, best->train_mse, best->val_mse, best->lambda, n, header.games,
+           "K %.6f  train_mse %.6f  val_mse %.6f  lambda %.1e  samples %d  games %d  nodes %d  seed %llu",
+           best->k, best->train_mse, best->val_mse, best->lambda, n, header.games, header.nodes,
            (unsigned long long)header.seed);
   if (!write_header(out_path, best->mg, best->eg, meta)) {
     free(mg_acc);

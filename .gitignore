@@ -1,7 +1,44 @@
-/.vscode
-/build
-/build-*/
-/external
+# Local settings and WeChat credentials
+/.vscode/
+/.env
+/.env.local
+private.wx*.key
+project.private.config.json
 .DS_Store
+
+# Dependencies and tool caches
+/external/
+node_modules/
+/.cache/
+/.zig-cache/
+/zig-out/
+__pycache__/
+
+# CMake builds, including cross builds and WeChat packages
+/build/
+/build-*/
+/cmake-build-*/
+/CMakeFiles/
+/CMakeCache.txt
+/cmake_install.cmake
+/CTestTestfile.cmake
+/Testing/
+/checkers_lto_probe/
+/checkers_lto_probe.c
+/compile_commands.json
+
+# Compiler and linker output
+*.o
+*.obj
+*.dSYM/
+*.exe
+*.wasm
+/checkers
+/checkers_gui
+/checkers_bench
+/checkers_tests
+/checkers_tuner
+
+# Tuner datasets and partial writes
 *.bin
 *.bin.part*

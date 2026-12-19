@@ -1,0 +1,6 @@
+{
+  "appid": "touristappid",
+  "projectname": "口袋跳棋",
+  "compileType": "game",
+  "setting": { "es6": true }
+}

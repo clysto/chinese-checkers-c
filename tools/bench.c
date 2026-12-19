@@ -13,14 +13,19 @@ static int64_t now_ms(void) {
   return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-static int repetitions(const uint64_t *hist, int n, uint64_t hash) {
-  int c = 0;
-  for (int i = 0; i < n; i++) {
-    if (hist[i] == hash) {
-      c++;
-    }
+/* Keep both engines warm across their own turns without letting either
+ * side use the other side's scores. Include the opening in the history. */
+static uint64_t side_salt(enum color_t turn) {
+  return turn == PIECE_RED ? 0 : UINT64_C(0x517cc1b727220a95);
+}
+
+static uint64_t *alloc_history(int max_plies) {
+  uint64_t *history = calloc((size_t)max_plies + 2, sizeof(*history));
+  if (!history) {
+    fprintf(stderr, "cannot allocate game history\n");
+    exit(EXIT_FAILURE);
   }
-  return c;
+  return history;
 }
 
 static void speed_one(const char *name, int use_baseline, int depth, int time_ms) {
@@ -60,6 +65,8 @@ static int play_game(enum color_t new_color, int opening_index, uint64_t node_bu
   struct game_t game;
   init_game(&game);
 
+  uint64_t *hist = alloc_history(max_plies);
+  int hist_len = 0;
   if (opening_index >= 0) {
     struct move_t buf[MAX_MOVES];
     struct move_t fwd[MAX_MOVES];
@@ -72,17 +79,16 @@ static int play_game(enum color_t new_color, int opening_index, uint64_t node_bu
     }
     if (nf > 0) {
       struct move_t book = fwd[opening_index % nf];
+      hist[hist_len++] = game.hash;
       game_apply_move(&game, &book);
     }
   }
 
-  uint64_t hist[256];
-  int hist_len = 0;
   int plies = 0;
   int result = 0; /* 1 new win, 0 draw, -1 new loss */
 
   while (plies < max_plies && !is_game_over(&game)) {
-    if (repetitions(hist, hist_len, game.hash) >= 2) {
+    if (game_threefold(hist, hist_len, game.hash)) {
       result = 0;
       break;
     }
@@ -91,6 +97,7 @@ static int play_game(enum color_t new_color, int opening_index, uint64_t node_bu
     lim.max_nodes = node_budget;
     lim.max_depth = 24;
     lim.threads = 1;
+    lim.tt_salt = side_salt(game.turn);
     lim.history = hist;
     lim.history_len = hist_len;
     struct search_info_t info;
@@ -112,9 +119,7 @@ static int play_game(enum color_t new_color, int opening_index, uint64_t node_bu
       result = new_side ? -1 : 1;
       break;
     }
-    if (hist_len < 256) {
-      hist[hist_len++] = game.hash;
-    }
+    hist[hist_len++] = game.hash;
     game_apply_move(&game, &best);
     plies++;
   }
@@ -124,6 +129,7 @@ static int play_game(enum color_t new_color, int opening_index, uint64_t node_bu
     bool new_won = red_won ? (new_color == PIECE_RED) : (new_color == PIECE_GREEN);
     result = new_won ? 1 : -1;
   }
+  free(hist);
   *plies_out = plies;
   return result;
 }
@@ -322,12 +328,12 @@ static int play_timed(int red_threads, int green_threads, int time_ms, int max_p
   search_reset_heuristics();
   struct game_t game;
   init_game(&game);
-  uint64_t hist[256];
+  uint64_t *hist = alloc_history(max_plies);
   int hist_len = 0;
   int plies = 0;
   int result = 0;
   while (plies < max_plies && !is_game_over(&game)) {
-    if (repetitions(hist, hist_len, game.hash) >= 2) {
+    if (game_threefold(hist, hist_len, game.hash)) {
       result = 0;
       break;
     }
@@ -338,6 +344,7 @@ static int play_timed(int red_threads, int green_threads, int time_ms, int max_p
     lim.time_ms = time_ms;
     lim.max_depth = 32;
     lim.threads = threads;
+    lim.tt_salt = side_salt(game.turn);
     lim.history = hist;
     lim.history_len = hist_len;
     struct search_info_t info;
@@ -351,15 +358,14 @@ static int play_timed(int red_threads, int green_threads, int time_ms, int max_p
       result = game.turn == PIECE_RED ? -1 : 1;
       break;
     }
-    if (hist_len < 256) {
-      hist[hist_len++] = game.hash;
-    }
+    hist[hist_len++] = game.hash;
     game_apply_move(&game, &best);
     plies++;
   }
   if (is_game_over(&game)) {
     result = (game.board.red == INITIAL_GREEN) ? 1 : -1;
   }
+  free(hist);
   *plies_out = plies;
   return result;
 }
@@ -478,7 +484,7 @@ static void run_match10(int games, int time_ms, int max_plies, int multi_threads
   run_equal_time(multi_threads, time_ms, games, max_plies);
 }
 
-enum { ENG_NEW = 0, ENG_BASE = 1, ENG_OLD_EVAL = 2 };
+enum { ENG_NEW = 0, ENG_BASE = 1, ENG_OLD_EVAL = 2, ENG_NO_ENDGAME = 3 };
 
 struct side_spec {
   int kind;
@@ -488,7 +494,7 @@ struct side_spec {
   const char *name;
 };
 
-static void apply_opening(struct game_t *game, int index) {
+static void apply_opening(struct game_t *game, int index, uint64_t *hist, int *hist_len) {
   struct move_t buf[MAX_MOVES];
   struct move_t fwd[64];
   int n = gen_moves(&game->board, game->board.red, buf, MAX_MOVES);
@@ -501,6 +507,7 @@ static void apply_opening(struct game_t *game, int index) {
   if (nf <= 0) {
     return;
   }
+  hist[(*hist_len)++] = game->hash;
   game_apply_move(game, &fwd[index % nf]);
   n = gen_moves(&game->board, game->board.green, buf, MAX_MOVES);
   nf = 0;
@@ -512,6 +519,7 @@ static void apply_opening(struct game_t *game, int index) {
   if (nf <= 0) {
     return;
   }
+  hist[(*hist_len)++] = game->hash;
   game_apply_move(game, &fwd[(index / 3) % nf]);
 }
 
@@ -539,6 +547,8 @@ static int think_side(struct side_spec *side, struct game_t *game, struct move_t
   lim.max_nodes = side->max_nodes;
   lim.max_depth = 32;
   lim.threads = side->threads;
+  lim.disable_endgame = side->kind == ENG_NO_ENDGAME;
+  lim.tt_salt = side_salt(game->turn);
   lim.history = hist;
   lim.history_len = hist_len;
   if (side->kind == ENG_BASE) {
@@ -561,15 +571,15 @@ static int play_specs(struct side_spec *red, struct side_spec *green, int max_pl
   baseline_clear();
   struct game_t game;
   init_game(&game);
-  if (opening >= 0) {
-    apply_opening(&game, opening);
-  }
-  uint64_t hist[256];
+  uint64_t *hist = alloc_history(max_plies);
   int hist_len = 0;
+  if (opening >= 0) {
+    apply_opening(&game, opening, hist, &hist_len);
+  }
   int plies = 0;
   int result = 0;
   while (plies < max_plies && !is_game_over(&game)) {
-    if (repetitions(hist, hist_len, game.hash) >= 2) {
+    if (game_threefold(hist, hist_len, game.hash)) {
       break;
     }
     struct side_spec *side = game.turn == PIECE_RED ? red : green;
@@ -584,15 +594,14 @@ static int play_specs(struct side_spec *red, struct side_spec *green, int max_pl
       result = game.turn == PIECE_RED ? -1 : 1;
       break;
     }
-    if (hist_len < 256) {
-      hist[hist_len++] = game.hash;
-    }
+    hist[hist_len++] = game.hash;
     game_apply_move(&game, &best);
     plies++;
   }
   if (result == 0 && is_game_over(&game)) {
     result = (game.board.red == INITIAL_GREEN) ? 1 : -1;
   }
+  free(hist);
   *plies_out = plies;
   return result;
 }
@@ -689,6 +698,10 @@ static void run_ablate(int argc, char **argv) {
   if (strcmp(which, "threads") == 0) {
     run_match("Ablation 1: 4-thread vs 1-thread, equal wall time",
               spec_new("4-thread", 4, budget, 0), spec_new("1-thread", 1, budget, 0), games, plies);
+  } else if (strcmp(which, "endgame") == 0) {
+    run_match("Solo table vs same engine without the table, equal nodes",
+              spec_new("table", 1, 0, (uint64_t)budget),
+              spec_kind(ENG_NO_ENDGAME, "no-table", 1, 0, (uint64_t)budget), games, plies);
   } else if (strcmp(which, "eval-time") == 0) {
     run_match("Equal-time ablation: tuned eval vs classic eval, 1 thread",
               spec_new("tuned", 1, budget, 0),
@@ -731,7 +744,7 @@ static void run_ablate(int argc, char **argv) {
     game_set_local_eval_cache(0);
   } else {
     printf("Unknown ablation '%s'\n", which);
-    printf("Use threads, eval-time, eval-time4, eval-nodes, base1, base4, or cache\n");
+    printf("Use threads, endgame, eval-time, eval-time4, eval-nodes, base1, base4, or cache\n");
   }
 }
 
@@ -831,7 +844,7 @@ int main(int argc, char **argv) {
 
   printf("\nSelf-play: %d games, %llu nodes/move, max %d plies, colors swapped\n",
          games, (unsigned long long)nodes, max_plies);
-  printf("Games 0..1 start from the initial position. Later games use a different red book move.\n");
+  printf("Games 0..1 start from the initial position. Later pairs share a red book move.\n");
   fflush(stdout);
 
   int wins = 0, draws = 0, losses = 0;
@@ -842,7 +855,7 @@ int main(int argc, char **argv) {
 
   for (int g = 0; g < games; g++) {
     enum color_t color = (g % 2 == 0) ? PIECE_RED : PIECE_GREEN;
-    int opening = (g < 2) ? -1 : (g - 2);
+    int opening = (g < 2) ? -1 : (g - 2) / 2;
     int plies = 0;
     int64_t gt = now_ms();
     int result = play_game(color, opening, nodes, max_plies, &plies, &new_nodes, &base_nodes,

@@ -102,6 +102,9 @@ bool game_is_move_valid(struct game_t *game, struct move_t *move);
 
 bool is_game_over(struct game_t *game);
 
+/* History excludes the current position. Hashes include the side to move. */
+bool game_threefold(const uint64_t *history, int len, uint64_t hash);
+
 uint64_t game_hash(struct game_t *game);
 
 int cc_square_score(enum color_t color, int square);

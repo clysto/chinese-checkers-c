@@ -41,7 +41,9 @@ if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
   # Executables can use -flto through the compiler driver. CheckIPOSupported
   # also tries to archive a static library, which needs llvm-ar/gcc-ar and is
   # a stricter requirement than this project has.
-  if(CHECKERS_ASAN OR CHECKERS_TSAN)
+  # The Zig/MinGW LTO probe passes for a trivial program, but the final
+  # link loses math and winpthreads symbols when using static raylib.
+  if(CHECKERS_ASAN OR CHECKERS_TSAN OR ZIG_CROSS_COMPILE_WINDOWS)
     set(CHECKERS_LTO_OK OFF)
   else()
   set(_lto_src "${CMAKE_BINARY_DIR}/checkers_lto_probe.c")
@@ -65,6 +67,7 @@ endif()
 
 set(CHECKERS_CORE
   src/checkers.c
+  src/endgame.c
   src/search.c
 )
 
@@ -81,56 +84,31 @@ add_executable(checkers_bench tools/bench.c ${CHECKERS_CORE} ${CHECKERS_BASELINE
 add_executable(checkers_tuner tools/tuner.c ${CHECKERS_CORE} ${CHECKERS_BASELINE})
 target_link_libraries(checkers PRIVATE Threads::Threads)
 target_link_libraries(checkers_tests PRIVATE Threads::Threads)
+enable_testing()
+add_test(NAME checkers_tests COMMAND checkers_tests)
 target_link_libraries(checkers_bench PRIVATE Threads::Threads)
 target_link_libraries(checkers_tuner PRIVATE Threads::Threads m)
 
 add_executable(checkers_gui
   src/gui/main.c
-  src/checkers.c
-  src/search.c
+  ${CHECKERS_CORE}
 )
 
-if(ZIG_CROSS_COMPILE_LINUX OR (UNIX AND NOT APPLE AND NOT ZIG_CROSS_COMPILE_WINDOWS))
-  message(STATUS "Linking Linux raylib")
-  target_include_directories(checkers_gui PRIVATE ${CMAKE_SOURCE_DIR}/external/raylib-5.5_linux_amd64/include)
-  target_link_libraries(checkers_gui PRIVATE
-    ${CMAKE_SOURCE_DIR}/external/raylib-5.5_linux_amd64/lib/libraylib.a
-    m pthread dl rt X11 GL)
-elseif(ZIG_CROSS_COMPILE_WINDOWS OR WIN32)
-  message(STATUS "Cross-compiling for Windows")
-  target_include_directories(checkers_gui PRIVATE ${CMAKE_SOURCE_DIR}/external/raylib-5.5_win64_mingw-w64/include)
-  target_link_libraries(checkers_gui PRIVATE ${CMAKE_SOURCE_DIR}/external/raylib-5.5_win64_mingw-w64/lib/raylib.dll)
+# Use the same GLFW instance as raylib for live resize. The prebuilt
+# shared libraries do not expose the GLFW callbacks.
+if(ZIG_CROSS_COMPILE_WINDOWS OR WIN32)
+  set(_raylib_dir "raylib-5.5_win64_mingw-w64")
+  set(_raylib_libs opengl32 gdi32 winmm)
+elseif(APPLE)
+  set(_raylib_dir "raylib-5.5_macos")
+  set(_raylib_libs "-framework Cocoa" "-framework IOKit" "-framework CoreVideo" "-framework OpenGL")
 else()
-  # macOS. Live resize is an NSWindowDidResizeNotification observer in
-  # src/gui/macos_resize.m, so it works whether raylib is a static archive or a
-  # dylib (a dylib does not export GLFW). Prefer the archive when the official
-  # raylib-5.5_macos package ships both. The .m file is MRC: do not pass
-  # -fobjc-arc.
-  message(STATUS "Linking macOS raylib")
-  set(_raylib_mac "${CMAKE_SOURCE_DIR}/external/raylib-5.5_macos")
-  target_include_directories(checkers_gui PRIVATE "${_raylib_mac}/include")
-  if(EXISTS "${_raylib_mac}/lib/libraylib.a")
-    target_link_libraries(checkers_gui PRIVATE
-      "${_raylib_mac}/lib/libraylib.a"
-      "-framework Cocoa"
-      "-framework IOKit"
-      "-framework CoreVideo"
-      "-framework OpenGL")
-  else()
-    target_link_libraries(checkers_gui PRIVATE
-      "${_raylib_mac}/lib/libraylib.dylib"
-      "-framework Cocoa")
-  endif()
-  if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.16")
-    enable_language(OBJC)
-    set_source_files_properties(src/gui/macos_resize.m PROPERTIES
-      COMPILE_FLAGS "-fno-objc-arc")
-  else()
-    set_source_files_properties(src/gui/macos_resize.m PROPERTIES
-      LANGUAGE C
-      COMPILE_FLAGS "-x objective-c -fno-objc-arc")
-  endif()
-  target_sources(checkers_gui PRIVATE src/gui/macos_resize.m)
+  set(_raylib_dir "raylib-5.5_linux_amd64")
+  # This GLFW build loads X11 and OpenGL dynamically.
+  set(_raylib_libs dl rt)
 endif()
 
-target_link_libraries(checkers_gui PRIVATE m Threads::Threads)
+set(_raylib_root "${CMAKE_SOURCE_DIR}/external/${_raylib_dir}")
+target_include_directories(checkers_gui PRIVATE "${_raylib_root}/include")
+target_link_libraries(checkers_gui PRIVATE
+  "${_raylib_root}/lib/libraylib.a" ${_raylib_libs} m Threads::Threads)

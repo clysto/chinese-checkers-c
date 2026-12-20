@@ -39,6 +39,7 @@ struct sctx {
   bool use_endgame;
   int (*eval)(struct game_t *);
   int64_t deadline_ms;
+  const _Atomic(int64_t) *live_deadline_ms;
   uint64_t nodes;
   uint64_t max_nodes;
   int seldepth;
@@ -71,6 +72,7 @@ struct smp_shared {
 
 struct worker {
   struct sctx ctx;
+  struct search_progress *progress;
   struct move_t (*killers)[2];
   int (*history)[81][81];
   struct smp_shared *shared;
@@ -373,6 +375,15 @@ static void flush_nodes(struct worker *w) {
   w->pending = 0;
 }
 
+static bool out_of_time(const struct sctx *ctx) {
+  int64_t deadline = ctx->deadline_ms;
+  if (ctx->live_deadline_ms) {
+    int64_t live = atomic_load_explicit(ctx->live_deadline_ms, memory_order_relaxed);
+    if (!deadline || (live && live < deadline)) deadline = live;
+  }
+  return deadline != 0 && now_ms() >= deadline;
+}
+
 static bool begin_node(struct worker *w) {
   struct sctx *ctx = &w->ctx;
   ctx->nodes++;
@@ -412,7 +423,7 @@ static bool begin_node(struct worker *w) {
     }
     return false;
   }
-  if ((ctx->nodes & 1023) == 0 && ctx->deadline_ms != 0 && now_ms() >= ctx->deadline_ms) {
+  if ((ctx->nodes & 1023) == 0 && out_of_time(ctx)) {
     ctx->aborted = true;
     if (w->shared != NULL) {
       atomic_store_explicit(&w->shared->stop, true, memory_order_relaxed);
@@ -438,7 +449,7 @@ static bool limits_hit(struct worker *w) {
     }
     return true;
   }
-  if (ctx->deadline_ms != 0 && now_ms() >= ctx->deadline_ms) {
+  if (out_of_time(ctx)) {
     ctx->aborted = true;
     if (w->shared != NULL) {
       atomic_store_explicit(&w->shared->stop, true, memory_order_relaxed);
@@ -886,8 +897,17 @@ static int root_search(struct worker *w, struct game_t *game, int depth, int alp
   struct move_t best = ctx->moves[0][0];
   int completed = 0;
   bool cut = false;
+  struct search_progress *progress = w->progress;
+  if (progress && progress->completed) {
+    /* Keep the exact order of the root that was interrupted. Only its
+     * unfinished child needs retrying, with the transposition table warm. */
+    memcpy(ctx->moves[0], progress->order, n * sizeof(struct move_t));
+    completed = progress->completed;
+    *best_move = best = progress->partial_best;
+    alpha = best_score = progress->partial_score;
+  }
 
-  for (int i = 0; i < n; i++) {
+  for (int i = completed; i < n; i++) {
     if (limits_hit(w) || ctx->halt_reason != 0) {
       break;
     }
@@ -931,6 +951,7 @@ static int root_search(struct worker *w, struct game_t *game, int depth, int alp
     return SCORE_NAN;
   }
   if (cut || completed == n) {
+    if (progress) progress->completed = 0;
     if (!cut && !ctx->aborted && ctx->halt_reason == 0) {
       enum hash_flag_t flag = (best_score > alpha_orig) ? HASH_EXACT : HASH_ALPHA;
       int store_score = (flag == HASH_EXACT) ? best_score : alpha_orig;
@@ -943,11 +964,18 @@ static int root_search(struct worker *w, struct game_t *game, int depth, int alp
     *status = ROOT_ABORT;
     return SCORE_NAN;
   }
+  if (progress) {
+    memcpy(progress->order, ctx->moves[0], n * sizeof(struct move_t));
+    progress->completed = completed;
+    progress->partial_best = best;
+    progress->partial_score = best_score;
+  }
   *status = ROOT_PARTIAL;
   return best_score;
 }
 
 static void prepare_context(struct sctx *ctx, const struct search_limits_t *limits) {
+  ctx->live_deadline_ms = limits ? limits->live_deadline_ms : NULL;
   ctx->eval = eval_fn ? eval_fn : game_evaluate;
   ctx->tt_salt = limits ? limits->tt_salt : 0;
   ctx->use_endgame = !limits || !limits->disable_endgame;
@@ -992,7 +1020,7 @@ static void prepare_worker(struct worker *w, const struct search_limits_t *limit
     w->ctx.max_nodes = limits->max_nodes;
     w->ctx.cancel = limits->cancel;
   }
-  clear_killer_moves();
+  if (!limits || !limits->progress || !limits->progress->depth) clear_killer_moves();
 }
 
 static bool most_forward(struct game_t *game, struct move_t *out) {
@@ -1062,13 +1090,18 @@ static void note_completed_depth(struct smp_shared *shared, int depth) {
 static void id_loop(struct worker *w, struct game_t *game, int max_depth, struct id_result *out) {
   memset(out, 0, sizeof(*out));
   out->move = (struct move_t){-1, -1};
-  if (most_forward(game, &out->move)) {
+  if (w->progress && w->progress->depth) {
+    out->move = w->progress->best;
+    out->score = w->progress->score;
+    out->depth = w->progress->depth;
+    out->have = 1;
+  } else if (most_forward(game, &out->move)) {
     out->have = 1;
   }
 
   int window = 50;
   int prev = 0;
-  int depth = 1;
+  int depth = out->depth + 1;
   while (depth <= max_depth) {
     if (w->shared != NULL &&
         atomic_load_explicit(&w->shared->found_mate, memory_order_relaxed)) {
@@ -1225,10 +1258,18 @@ static int think_single(struct game_t *game, struct move_t *best_move,
                         const struct search_limits_t *limits, struct search_info_t *info) {
   struct worker worker;
   prepare_worker(&worker, limits);
-  tt_new_search();
-  history_decay();
+  worker.progress = limits ? limits->progress : NULL;
+  if (!worker.progress || !worker.progress->depth) {
+    tt_new_search();
+    history_decay();
+  }
   struct id_result result;
   id_loop(&worker, game, clamp_depth(limits), &result);
+  if (worker.progress) {
+    worker.progress->depth = result.depth;
+    worker.progress->score = result.score;
+    worker.progress->best = result.move;
+  }
   if (best_move != NULL) {
     if (result.have) {
       *best_move = result.move;

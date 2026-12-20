@@ -1,7 +1,9 @@
 // The engine and all mutable game state live in this one Worker.
-const budgetMs = 5000
+// Yield to the event loop after each slice. The board acknowledges only the
+// current request, so a move, undo or reset can supersede an in-flight slice.
+let request = 0
 let engine
-let player = 0 // 0 = red, 1 = green. Red always moves first.
+let player = 0 // 0 = red, 1 = green. A handicap lets either colour start.
 
 function reportError(error) {
   worker.postMessage({ error: String(error) })
@@ -20,21 +22,46 @@ function sendBoard(ply) {
       if (engine.legal(src, dst)) targets[src].push(dst)
     }
   }
-  worker.postMessage({ player, pieces, targets, ply, status, last: engine.last_move() })
+  worker.postMessage({ request, player, pieces, targets, ply, status, last: engine.last_move(),
+    firstAt: engine.first_at(), openingTurns: engine.opening_turns() })
+}
+
+function step() {
+  const foreground = engine.status() === 1 - player
+  const depth = engine.search_step(foreground ? 140 : 65)
+  if (depth >= 0) {
+    worker.postMessage({ request, step: true, depth })
+  } else if (foreground) {
+    advance(engine.reply(player))
+  }
 }
 
 function advance(ply) {
   sendBoard(ply)
-  if (engine.status() === 1 - player) sendBoard(engine.reply(budgetMs, player))
+  if (engine.status() >= 2 || engine.first_at() || engine.opening_turns() > 1) return
+  if (!engine.begin_search(player)) throw new Error('无法启动搜索')
+  step()
 }
 
 function handle(message) {
   try {
+    if (message.type === 'finish') {
+      if (message.request === request && engine.first_at() && engine.status() === 1 - player) {
+        advance(engine.finish_move(player))
+      }
+      return
+    }
+    if (message.type === 'step') {
+      if (message.request === request && !engine.first_at() && engine.status() < 2) step()
+      return
+    }
+    request = message.request
     if (message.type === 'reset') {
       player = message.player === 1 ? 1 : 0
-      advance(engine.reset())
+      const seed = 1 + Math.floor(Math.random() * 0x3fffffff)
+      advance(engine.reset(seed, message.seconds, player, message.handicap))
     } else if (message.type === 'undo') {
-      sendBoard(engine.undo(player))
+      advance(engine.undo(player))
     } else if (message.type === 'play' && engine.status() === player) {
       advance(engine.play(message.src, message.dst))
     }

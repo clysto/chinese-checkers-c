@@ -78,19 +78,29 @@ set(CHECKERS_BASELINE
 
 find_package(Threads REQUIRED)
 
-add_executable(checkers src/main.c ${CHECKERS_CORE} ${CHECKERS_BASELINE})
+set(CHECKERS_AI src/opening.c src/ai.c src/match.c)
+add_executable(checkers src/main.c src/opening.c ${CHECKERS_CORE} ${CHECKERS_BASELINE})
 add_executable(checkers_tests tests/tests.c ${CHECKERS_CORE} ${CHECKERS_BASELINE})
+add_executable(checkers_ai_tests tests/ai.c ${CHECKERS_AI} ${CHECKERS_CORE})
+add_executable(checkers_match_tests tests/match.c src/match.c src/checkers.c src/endgame.c)
+add_executable(checkers_bookgen EXCLUDE_FROM_ALL tools/bookgen.c ${CHECKERS_CORE})
 add_executable(checkers_bench tools/bench.c ${CHECKERS_CORE} ${CHECKERS_BASELINE})
 add_executable(checkers_tuner tools/tuner.c ${CHECKERS_CORE} ${CHECKERS_BASELINE})
 target_link_libraries(checkers PRIVATE Threads::Threads)
 target_link_libraries(checkers_tests PRIVATE Threads::Threads)
+target_link_libraries(checkers_ai_tests PRIVATE Threads::Threads)
+target_link_libraries(checkers_bookgen PRIVATE Threads::Threads)
 enable_testing()
 add_test(NAME checkers_tests COMMAND checkers_tests)
+add_test(NAME checkers_ai_tests COMMAND checkers_ai_tests)
+add_test(NAME checkers_book_coverage COMMAND checkers_ai_tests --expanded)
+add_test(NAME checkers_match_tests COMMAND checkers_match_tests)
 target_link_libraries(checkers_bench PRIVATE Threads::Threads)
 target_link_libraries(checkers_tuner PRIVATE Threads::Threads m)
 
 add_executable(checkers_gui
   src/gui/main.c
+  ${CHECKERS_AI}
   ${CHECKERS_CORE}
 )
 

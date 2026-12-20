@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>口袋跳棋 本地预览</title>
+  <link rel="icon" href="icon.png">
+  <style>
+    body {
+      margin: 0;
+      overflow: hidden;
+      background: radial-gradient(ellipse at 50% 30%, #23635d, #123f3e 72%, #0c3333) fixed;
+    }
+    body::before {
+      content: "";
+      position: fixed;
+      inset: 0;
+      background: url("data:image/svg+xml,%3Csvg viewBox='0 0 100 173.2' width='100' height='173.2' xmlns='http://www.w3.org/2000/svg'%3E%3Cpath d='M0 0L100 173.2M100 0L0 173.2M0 86.6H100M0 0H100M0 173.2H100' fill='none' stroke='%23c4ead7' stroke-opacity='.26'/%3E%3Ccircle cx='50' cy='86.6' r='6.5' fill='%23c4ead7'/%3E%3C/svg%3E") center;
+      opacity: .13;
+      mask-image: linear-gradient(120deg, black, transparent 42%, transparent 58%, black);
+    }
+    main {
+      position: absolute;
+      left: 50%;
+      top: 50%;
+      transform: translate(-50%, -50%) scale(var(--scale, 1));
+      overflow: hidden;
+      border-radius: 30px;
+      background: #f8f5ed;
+      box-shadow: 0 0 0 6px #092d2c, 0 0 0 7px #649087, 0 22px 60px #051b1dcc;
+    }
+    main.full { border-radius: 0; box-shadow: none }
+    canvas { display: block; width: 100%; height: 100%; touch-action: none }
+    select {
+      position: absolute;
+      top: 16px;
+      right: 16px;
+      width: 110px;
+      height: 32px;
+      border: 1px solid #193f3b26;
+      border-radius: 18px;
+      appearance: none;
+      padding: 0 24px 0 12px;
+      color: #193f3b;
+      background: #ffffff80 url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 14 14'%3E%3Cpath d='m3 5 4 4 4-4' fill='none' stroke='%23193f3b' stroke-linecap='round' stroke-width='1.5'/%3E%3C/svg%3E") no-repeat right 10px center / 14px;
+      font: 13px system-ui, sans-serif;
+      cursor: pointer;
+    }
+    select:hover { background-color: #fff }
+  </style>
+</head>
+<body>
+  <main>
+    <canvas aria-label="口袋跳棋棋盘"></canvas>
+    <select aria-label="预览尺寸" title="切换预览尺寸">
+      <option value="">适应窗口</option>
+      <option value="320x568">320 × 568</option>
+      <option value="390x844">390 × 844</option>
+      <option value="430x932">430 × 932</option>
+    </select>
+  </main>
+  <script type="module" src="game.js"></script>
+</body>
+</html>

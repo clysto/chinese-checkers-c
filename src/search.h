@@ -28,6 +28,15 @@ struct hash_entry_t {
   struct move_t best;
 };
 
+/* Single-thread cooperative search. Zero-initialize for each new position
+ * and history. A time slice may finish only a prefix of the next iteration. */
+struct search_progress {
+  int depth, score;
+  struct move_t best;
+  int completed, partial_score;
+  struct move_t partial_best, order[MAX_MOVES];
+};
+
 struct search_limits_t {
   /* >0: wall-clock budget in ms. 0: no time limit. <0: already expired. */
   int time_ms;
@@ -47,6 +56,10 @@ struct search_limits_t {
   uint64_t tt_salt;
   /* For paired tests with and without the solo endgame table. */
   bool disable_endgame;
+  /* Optional absolute CLOCK_MONOTONIC deadline in ms, adjustable while
+   * thinking. A ponder hit can keep the current iteration and all helpers. */
+  const _Atomic(int64_t) *live_deadline_ms;
+  struct search_progress *progress;
 };
 
 struct search_info_t {

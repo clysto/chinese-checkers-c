@@ -4,6 +4,7 @@
 #include <time.h>
 
 #include "checkers.h"
+#include "opening.h"
 #include "search.h"
 
 static int64_t now_ms(void) {
@@ -24,6 +25,14 @@ int main(int argc, char **argv) {
   struct game_t game;
   init_game(&game);
   draw_board(&game.board);
+
+  /* An explicit millisecond budget still benchmarks the search itself. */
+  struct book_move entry;
+  if (argc == 1 && opening_lookup(&game, NULL, 0, 0, &entry)) {
+    printf("move %02d->%02d  book  score %d  depth %d\n",
+           entry.move.src, entry.move.dst, entry.score, entry.depth);
+    return 0;
+  }
 
   struct search_limits_t lim;
   memset(&lim, 0, sizeof(lim));

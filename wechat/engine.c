@@ -1,7 +1,8 @@
 #include <stdlib.h>
 #include <time.h>
 
-#include "search.h"
+#include "ai.h"
+#include "match.h"
 
 /* The worker supplies milliseconds as a JS Number. Keep WASI's i64 clock
  * arguments and the engine's 128-bit bitboards inside the module. */
@@ -17,15 +18,21 @@ int worker_clock_gettime(clockid_t id, struct timespec *ts) {
 }
 
 static struct game_t game;
+static struct match_t match;
+static struct ai_player ai = {.threads = 1, .move_ms = 5000, .ponder_ms = 15000, .use_book = true};
 static uint64_t *history;
 static struct move_t *moves;
 static int count, capacity;
 
 #define EXPORT(name) __attribute__((export_name(#name))) int name
 
-EXPORT(reset)(void) {
+EXPORT(reset)(uint32_t seed, int seconds, int player, int handicap) {
+  ai_stop(&ai);
+  ai.book_seed = seed;
+  ai.move_ms = (seconds == 8 || seconds == 10) ? seconds * 1000 : 5000;
   init_zobrist();
-  init_game(&game);
+  match_start(&match, &game, player, handicap);
+  ai.use_book = !match.handicap;
   search_reset_heuristics();
   count = 0;
   return count;
@@ -38,12 +45,17 @@ EXPORT(piece)(int p) {
   return 0;
 }
 
-/* 0/1 = red/green to move, 2/3 = red/green won, 4 = repetition. */
+/* During the finish, only the trailing side still moves. */
 EXPORT(status)(void) {
-  if (game.board.red == INITIAL_GREEN) return 2;
-  if (game.board.green == INITIAL_RED) return 3;
-  if (game_threefold(history, count, game.hash)) return 4;
-  return game.turn;
+  return match_status(&match, &game, history, count);
+}
+
+EXPORT(first_at)(void) {
+  return match.first_at;
+}
+
+EXPORT(opening_turns)(void) {
+  return match_opening_turns(&match, count);
 }
 
 EXPORT(last_move)(void) {
@@ -73,26 +85,51 @@ EXPORT(play)(int src, int dst) {
   }
   history[count] = game.hash;
   moves[count] = (struct move_t){src, dst};
-  game_apply_move(&game, &moves[count++]);
+  match_play(&match, &game, moves[count], count + 1);
+  count++;
+  if (match.first_at || status() >= 2) ai_stop(&ai);
   return count;
 }
 
-EXPORT(reply)(int ms, int player) {
-  if ((unsigned)player > 1 || status() != 1 - player || ms <= 0) return -1;
-  struct search_limits_t limits = {
-      .time_ms = ms, .max_depth = 24, .threads = 1,
-      .history = history, .history_len = count,
-  };
-  struct move_t best;
-  think(&game, &best, &limits, NULL);
-  return play(best.src, best.dst);
+/* Called after each change of position. Preserve the previous job until
+ * ai_position has compared the played move with its prediction. */
+EXPORT(begin_search)(int player) {
+  if ((unsigned)player > 1 || status() >= 2) return 0;
+  if (match.first_at || opening_turns() > 1) {
+    ai_stop(&ai);
+    return 1;
+  }
+  return ai_position(&ai, &game, history, count, game.turn == (enum color_t)player);
+}
+
+EXPORT(finish_move)(int player) {
+  struct move_t move;
+  if ((unsigned)player > 1 || !match.first_at || status() != 1 - player ||
+      !match_finish_move(&game, &move)) return -1;
+  return play(move.src, move.dst);
+}
+
+/* -1 means finished. While pending, only foreground depth is public. */
+EXPORT(search_step)(int ms) {
+  int depth;
+  if (ms <= 0 || !ai_step(&ai, ms, &depth)) return -1;
+  return depth;
+}
+
+EXPORT(reply)(int player) {
+  struct ai_reply result;
+  if ((unsigned)player > 1 || status() != 1 - player || !ai_poll(&ai, &result)) return -1;
+  return play(result.move.src, result.move.dst);
 }
 
 EXPORT(undo)(int player) {
   /* Preserve the AI's opening when the human plays green. */
-  if ((unsigned)player > 1 || !count || (player == PIECE_GREEN && count == 1)) return count;
+  if ((unsigned)player > 1 || !count ||
+      (!match.handicap && player == PIECE_GREEN && count == 1)) return count;
+  ai_stop(&ai);
   do {
-    game_undo_move(&game, &moves[--count]);
+    match_undo(&match, &game, moves[count - 1], count);
+    count--;
   } while (count && game.turn != (enum color_t)player);
   return count;
 }

@@ -36,6 +36,9 @@ __pycache__/
 /checkers
 /checkers_gui
 /checkers_bench
+/checkers_bookgen
+/checkers_ai_tests
+/checkers_match_tests
 /checkers_tests
 /checkers_tuner
 

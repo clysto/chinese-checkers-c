@@ -24,11 +24,13 @@ async function upload(ci, project, version) {
   if (account.appid !== project.appid || account.isSandbox !== false || account.gameApp !== true) {
     throw new Error('微信未确认当前 AppID 为正式小游戏账号，已停止上传。')
   }
-  await ci.upload({
+  const result = await ci.upload({
     project, version, setting: { es6: true },
-    desc: '《口袋跳棋》支持单机人机对局、选边、连续跳跃和悔棋。'
+    desc: process.env.WECHAT_GAME_DESC || '《口袋跳棋》支持单机人机对局、选边、连续跳跃和悔棋。'
   })
-  console.log(`小游戏 ${version} 已上传到开发版本。请在微信公众平台的「版本管理」中提交审核。`)
+  console.log(`小游戏 ${version} 已上传到开发版本。`)
+  if (result?.strUint64Version) console.log('微信版本 ID', result.strUint64Version)
+  if (result?.subPackageInfo) console.log('代码包信息', result.subPackageInfo)
 }
 
 async function main() {
@@ -37,7 +39,7 @@ async function main() {
     throw new Error('用法  node wechat/upload.cjs 1.0.0 [--check]')
   }
   const check = flag === '--check'
-  const account = check ? null : credentials('game')
+  const account = check ? null : credentials()
   const previousDir = process.cwd()
   fs.mkdirSync(out, { recursive: true })
   const build = fs.mkdtempSync(path.join(out, 'game-build-'))
@@ -56,7 +58,10 @@ async function main() {
       })
       const zip = path.join(out, `checkers-game-${version}-local.zip`)
       const result = await ci.getCompiledResult({ project, setting: { es6: true } }, zip)
-      for (const file of ['game.js', 'game.json', 'icon.png', 'board.js', 'workers/engine.js', 'checkers.wasm']) {
+      const sounds = fs.readdirSync(path.join(projectPath, 'sounds'))
+        .filter(name => name.endsWith('.mp3')).map(name => 'sounds/' + name)
+      for (const file of ['game.js', 'game.json', 'icon.png', 'board.js', 'board-art.js', 'sound.js', ...sounds,
+                          'workers/engine.js', 'checkers.wasm']) {
         if (!result[file]) throw new Error(`编译包缺失 ${file}`)
       }
       if (!fs.readFileSync(path.join(projectPath, 'checkers.wasm')).equals(result['checkers.wasm'])) {

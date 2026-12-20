@@ -1,9 +1,0 @@
-{
-  "pages": ["pages/board/index"],
-  "workers": "workers",
-  "window": {
-    "navigationBarTitleText": "口袋跳棋",
-    "navigationBarBackgroundColor": "#f8f5ed",
-    "navigationBarTextStyle": "black"
-  }
-}

@@ -1,18 +1,16 @@
 #include <errno.h>
 #include <limits.h>
-#include <pthread.h>
 #include <raylib.h>
 #include <rlgl.h>
-#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 #include "../checkers.h"
-#include "../search.h"
+#include "../ai.h"
+#include "../match.h"
 
 #define SCREEN_WIDTH 400
 #define SCREEN_HEIGHT 640
@@ -36,10 +34,13 @@ enum color_t player_color = PIECE_RED;
 uint128_t selected_moves = 0;
 struct move_t ai_last_move = {-1, -1};
 bool game_over = false;
+static struct match_t match;
+static int next_handicap;
+static double finish_time;
+static bool result_open, book_enabled;
 
 struct played_t {
   struct move_t move;
-  enum color_t side;
   /* Search score from the AI's point of view after this move, or none yet. */
   bool has_score;
   int ai_score;
@@ -53,30 +54,10 @@ static int history_capacity;
 static bool hud_has_score = false;
 static int hud_ai_score = 0;
 
-static pthread_mutex_t result_mu = PTHREAD_MUTEX_INITIALIZER;
-static struct move_t result_move = {-1, -1};
-static int result_gen = -1;
-static bool result_ready = false;
-static bool search_inflight = false;
-static int search_generation = 0;
-static atomic_bool search_cancel = false;
-static pthread_t search_thread_id;
-static bool search_joinable = false;
-static bool ai_needed = false;
+static struct ai_player ai = {.move_ms = 5000, .ponder_ms = 15000, .use_book = true};
+static bool fixed_book = false;
 static bool modal_open = false;
 static bool frame_busy = false;
-/* 0: one worker per hardware thread. Set from -t / --threads before any search. */
-static int ai_threads = 0;
-
-static struct search_info_t result_info;
-static int64_t result_ms = 0;
-
-struct search_job {
-  struct game_t snapshot;
-  int gen;
-  int hist_len;
-  uint64_t hist[];
-};
 
 static inline void rotate60(float *x, float *y) {
   float x0 = *x;
@@ -106,137 +87,44 @@ static void restore_hud_score(void) {
 }
 
 static void reset_position(void) {
-  init_game(&game);
+  match_start(&match, &game, player_color, next_handicap);
+  ai.use_book = book_enabled && !match.handicap;
   history_len = 0;
   clear_hud_score();
   selected = -1;
   selected_moves = 0;
   ai_last_move = (struct move_t){-1, -1};
   game_over = false;
+  result_open = false;
 }
 
-static int64_t now_ms(void) {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
-
-static void log_ai_move(struct move_t move, const struct search_info_t *info, int64_t elapsed_ms) {
-  if (elapsed_ms < 1) {
-    elapsed_ms = 1;
-  }
-  double nps = (double)info->nodes * 1000.0 / (double)elapsed_ms;
-  printf("move %02d->%02d  depth %d  time %lld ms  nodes %llu  threads %d  nps %.0f  score %+d\n",
-         move.src, move.dst, info->depth, (long long)elapsed_ms, (unsigned long long)info->nodes,
-         info->threads, nps, info->score);
+static void log_ai_move(const struct ai_reply *reply) {
+  const struct search_info_t *info = &reply->info;
+  const char *source = reply->source == MOVE_BOOK ? "book" :
+                       reply->source == MOVE_PONDER ? "ponder hit" : "search";
+  double nps = (double)info->nodes * 1000.0 / (reply->elapsed_ms > 0 ? reply->elapsed_ms : 1);
+  printf("move %02d->%02d  %s  depth %d  time %lld ms  nodes %llu  threads %d  nps %.0f  score %+d\n",
+         reply->move.src, reply->move.dst, source, info->depth, (long long)reply->elapsed_ms,
+         (unsigned long long)info->nodes, info->threads, nps, info->score);
   fflush(stdout);
 }
 
-static void *search_thread(void *arg) {
-  struct search_job *job = arg;
-  struct move_t best = {-1, -1};
-  struct search_limits_t lim;
-  memset(&lim, 0, sizeof(lim));
-  lim.time_ms = 5000;
-  lim.max_depth = 24;
-  lim.threads = ai_threads;
-  lim.history = job->hist;
-  lim.history_len = job->hist_len;
-  lim.cancel = &search_cancel;
-  struct search_info_t info;
-  memset(&info, 0, sizeof(info));
-  int64_t t0 = now_ms();
-  think(&job->snapshot, &best, &lim, &info);
-  int64_t elapsed = now_ms() - t0;
-
-  pthread_mutex_lock(&result_mu);
-  if (job->gen == search_generation && best.src >= 0 &&
-      !atomic_load(&search_cancel)) {
-    result_move = best;
-    result_info = info;
-    result_ms = elapsed;
-    result_gen = job->gen;
-    result_ready = true;
-  }
-  search_inflight = false;
-  pthread_mutex_unlock(&result_mu);
-  free(job);
-  return NULL;
-}
-
-static void join_search_thread(void) {
-  pthread_mutex_lock(&result_mu);
-  bool joinable = search_joinable;
-  pthread_t id = search_thread_id;
-  if (joinable) {
-    search_joinable = false;
-  }
-  pthread_mutex_unlock(&result_mu);
-  if (joinable) {
-    pthread_join(id, NULL);
-  }
-}
-
-static void start_search(void) {
-  pthread_mutex_lock(&result_mu);
-  if (search_inflight || game_over) {
-    pthread_mutex_unlock(&result_mu);
+static void update_ai(void) {
+  if (game_over || match.first_at || match_opening_turns(&match, history_len) > 1) {
+    ai_stop(&ai);
+    finish_time = GetTime() + .48;
     return;
   }
-  bool join_old = search_joinable;
-  pthread_t old_id = search_thread_id;
-  if (join_old) {
-    search_joinable = false;
+  if (!ai_position(&ai, &game, pos_hist, history_len, game.turn == player_color)) {
+    fprintf(stderr, "Cannot start search thread\n");
   }
-  pthread_mutex_unlock(&result_mu);
-  if (join_old) {
-    pthread_join(old_id, NULL);
-  }
-
-  pthread_mutex_lock(&result_mu);
-  if (search_inflight || game_over) {
-    pthread_mutex_unlock(&result_mu);
-    return;
-  }
-  size_t history_bytes = (size_t)history_len * sizeof(*pos_hist);
-  struct search_job *job = malloc(sizeof(*job) + history_bytes);
-  if (job == NULL) {
-    pthread_mutex_unlock(&result_mu);
-    return;
-  }
-  job->snapshot = game;
-  job->gen = search_generation;
-  job->hist_len = history_len;
-  if (history_bytes) {
-    memcpy(job->hist, pos_hist, history_bytes);
-  }
-  search_inflight = true;
-  result_ready = false;
-  atomic_store(&search_cancel, false);
-  pthread_mutex_unlock(&result_mu);
-
-  pthread_t thread_id;
-  if (pthread_create(&thread_id, NULL, search_thread, job) != 0) {
-    pthread_mutex_lock(&result_mu);
-    search_inflight = false;
-    pthread_mutex_unlock(&result_mu);
-    free(job);
-    return;
-  }
-  pthread_mutex_lock(&result_mu);
-  search_thread_id = thread_id;
-  search_joinable = true;
-  pthread_mutex_unlock(&result_mu);
 }
 
 static void request_new_game(void) {
-  atomic_store(&search_cancel, true);
-  pthread_mutex_lock(&result_mu);
-  search_generation++;
-  result_ready = false;
+  ai_stop(&ai);
   reset_position();
-  ai_needed = player_color == PIECE_GREEN;
-  pthread_mutex_unlock(&result_mu);
+  ai.book_seed = fixed_book ? 0 : GetRandomValue(1, 0x3fffffff);
+  update_ai();
 }
 
 static void choose_color(enum color_t color) {
@@ -246,7 +134,7 @@ static void choose_color(enum color_t color) {
 }
 
 static bool position_finished(void) {
-  return is_game_over(&game) || game_threefold(pos_hist, history_len, game.hash);
+  return match_status(&match, &game, pos_hist, history_len) >= 2;
 }
 
 static bool push_history_and_apply(struct move_t move) {
@@ -265,97 +153,64 @@ static bool push_history_and_apply(struct move_t move) {
     history_capacity = cap;
   }
   pos_hist[history_len] = game.hash;
-  history[history_len++] = (struct played_t){move, game.turn, hud_has_score, hud_ai_score};
-  game_apply_move(&game, &move);
+  history[history_len++] = (struct played_t){move, hud_has_score, hud_ai_score};
+  match_play(&match, &game, move, history_len);
   game_over = position_finished();
+  result_open = game_over;
   return true;
 }
 
+static bool can_undo_turn(void) {
+  return history_len > (!match.handicap && player_color == PIECE_GREEN ? 1 : 0);
+}
+
 static void undo_turn(void) {
-  pthread_mutex_lock(&result_mu);
-  if (search_inflight) {
-    atomic_store(&search_cancel, true);
-    search_generation++;
-    result_ready = false;
-  }
-  pthread_mutex_unlock(&result_mu);
-  if (history_len <= 0) {
-    return;
-  }
-  game_undo_move(&game, &history[history_len - 1].move);
-  history_len--;
-  if (history_len > 0 && history[history_len - 1].side == player_color) {
-    game_undo_move(&game, &history[history_len - 1].move);
+  if (!can_undo_turn()) return;
+  ai_stop(&ai);
+  do {
+    match_undo(&match, &game, history[history_len - 1].move, history_len);
     history_len--;
-  }
+  } while (history_len > 0 && game.turn != player_color);
+  result_open = false;
   ai_last_move = (struct move_t){-1, -1};
   selected = -1;
   selected_moves = 0;
   restore_hud_score();
   game_over = position_finished();
-  if (!game_over && game.turn != player_color) {
-    ai_needed = true;
-  }
+  update_ai();
 }
 
 static void poll_search(void) {
-  pthread_mutex_lock(&result_mu);
-  bool finished = search_joinable && !search_inflight;
-  pthread_mutex_unlock(&result_mu);
-  if (finished) {
-    join_search_thread();
-  }
-
-  struct move_t move = {-1, -1};
-  struct search_info_t info;
-  memset(&info, 0, sizeof(info));
-  int64_t elapsed = 0;
-  int gen = -1;
-  bool ready = false;
-  bool inflight = false;
-
-  pthread_mutex_lock(&result_mu);
-  inflight = search_inflight;
-  if (result_ready && result_gen == search_generation) {
-    ready = true;
-    move = result_move;
-    info = result_info;
-    elapsed = result_ms;
-    gen = result_gen;
-    result_ready = false;
-  }
-  pthread_mutex_unlock(&result_mu);
-
-  if (ready && gen == search_generation && game.turn != player_color && !game_over &&
-      game_is_move_valid(&game, &move)) {
-    /* info.score is from the side to move, which is the AI. Record it before
-     * the history entry so Undo can put this exact value back. */
-    hud_has_score = true;
-    hud_ai_score = info.score;
-    if (!push_history_and_apply(move)) {
-      restore_hud_score();
-      fprintf(stderr, "Cannot save move history\n");
-      return;
+  if (game_over || game.turn == player_color) return;
+  if (match.first_at) {
+    if (modal_open || GetTime() < finish_time) return;
+    struct move_t move;
+    if (match_finish_move(&game, &move) && push_history_and_apply(move)) {
+      ai_last_move = move;
+      update_ai();
     }
-    ai_last_move = move;
-    selected = -1;
-    selected_moves = 0;
-    log_ai_move(move, &info, elapsed);
+    return;
   }
+  if (!ai.job) update_ai();
 
-  if (!inflight && ai_needed && !game_over && game.turn != player_color) {
-    ai_needed = false;
-    start_search();
+  struct ai_reply reply;
+  if (!ai_poll(&ai, &reply) || !game_is_move_valid(&game, &reply.move)) return;
+  hud_has_score = true;
+  hud_ai_score = reply.info.score;
+  if (!push_history_and_apply(reply.move)) {
+    restore_hud_score();
+    fprintf(stderr, "Cannot save move history\n");
+    return;
   }
+  ai_last_move = reply.move;
+  selected = -1;
+  selected_moves = 0;
+  log_ai_move(&reply);
+  update_ai();
 }
 
 static void handle_click(int p) {
-  pthread_mutex_lock(&result_mu);
-  bool busy = search_inflight;
-  pthread_mutex_unlock(&result_mu);
-  if (game.turn != player_color || game_over || busy) {
-    return;
-  }
+  if (game.turn != player_color || game_over) return;
   bool own = player_color == PIECE_RED ? ((game.board.red >> p) & 1)
                                        : ((game.board.green >> p) & 1);
   if (own) {
@@ -378,14 +233,7 @@ static void handle_click(int p) {
     selected = -1;
     selected_moves = 0;
     ai_last_move = (struct move_t){-1, -1};
-    if (!game_over) {
-      atomic_store(&search_cancel, true);
-      pthread_mutex_lock(&result_mu);
-      search_generation++;
-      result_ready = false;
-      pthread_mutex_unlock(&result_mu);
-      ai_needed = true;
-    }
+    update_ai();
     return;
   }
   selected = -1;
@@ -653,18 +501,26 @@ static void draw_score_hud(float scale) {
 }
 
 static const char *status_text(bool searching) {
+  if (match.first_at) {
+    int gap = history_len - match.first_at;
+    if (game_over)
+      return TextFormat("%s by %d move%s", match.winner == player_color ? "You win" : "AI wins",
+                        gap, gap == 1 ? "" : "s");
+    if (!gap) return game.turn == player_color ? "AI finished. Keep playing" : "You won. AI finishing";
+    return TextFormat("%s played %d extra move%s", game.turn == player_color ? "You" : "AI",
+                      gap, gap == 1 ? "" : "s");
+  }
   if (game_over) {
-    if (!is_game_over(&game)) {
-      return "Draw by repetition";
-    }
-    bool red_won = game.board.red == INITIAL_GREEN;
-    bool i_won = player_color == PIECE_RED ? red_won : !red_won;
-    return i_won ? "You win" : "AI wins";
+    return "Draw by repetition";
+  }
+  int left = match_opening_turns(&match, history_len);
+  if (left) {
+    return TextFormat("Your start   %d move%s left", left, left == 1 ? "" : "s");
   }
   if (searching || game.turn != player_color) {
     return "AI thinking";
   }
-  return "Your turn";
+  return ai_pondering(&ai) ? "Your turn  (AI pondering)" : "Your turn";
 }
 
 static void draw_bottom_bar(int w, int h, bool searching, bool input, int *action) {
@@ -683,11 +539,10 @@ static void draw_bottom_bar(int w, int h, bool searching, bool input, int *actio
   float y = top + 36.0f;
   Rectangle bnew = {x, y, bw, 32};
   Rectangle bundo = {x + bw + gap, y, bw, 32};
-  bool can_undo = !searching && history_len > 0;
   if (ui_button(bnew, "New", true, input)) {
     *action = 1;
   }
-  if (ui_button(bundo, "Undo", can_undo, input)) {
+  if (ui_button(bundo, "Undo", can_undo_turn(), input)) {
     *action = 2;
   }
 }
@@ -697,7 +552,7 @@ static void draw_new_game_modal(int w, int h, bool input, int *action) {
 
   float pad = 18.0f;
   float mw = 300.0f;
-  float mh = pad + 24.0f + 10.0f + 18.0f + 14.0f + 48.0f + 16.0f + 36.0f + pad;
+  float mh = 284.0f;
   if (mw > (float)w - 24.0f) {
     mw = (float)w - 24.0f;
   }
@@ -714,6 +569,19 @@ static void draw_new_game_modal(int w, int h, bool input, int *action) {
   float y = box.y + pad;
   DrawText(title, (int)(box.x + (mw - title_w) / 2.0f), (int)y, title_size, GetColor(0x3d2814ff));
   y += title_size + 10.0f;
+
+  const char *lead = next_handicap ? TextFormat("You start with %d moves", next_handicap + 1)
+                                   : "Normal start (red first)";
+  DrawText(lead, (int)(box.x + (mw - MeasureText(lead, 17)) / 2), (int)y, 17, GetColor(0x6b4423ff));
+  y += 26.0f;
+  float unit = (mw - 2 * pad - 18) / 4;
+  for (int i = 0; i <= 3; i++) {
+    Rectangle option = {box.x + pad + (unit + 6) * i, y, unit, 34};
+    if (ui_button(option, i ? TextFormat("+%d", i) : "0", true, input)) next_handicap = i;
+    if (i == next_handicap)
+      DrawRectangleRoundedLinesEx(option, .4f, 6, 3, GetColor(0xe79732ff));
+  }
+  y += 52.0f;
 
   int sub_size = 18;
   const char *sub = "Play as";
@@ -745,6 +613,16 @@ static void draw_new_game_modal(int w, int h, bool input, int *action) {
       !CheckCollisionPointRec(mouse, box)) {
     *action = 5;
   }
+}
+
+static void draw_result_modal(int w, int h, bool input, int *action) {
+  DrawRectangle(0, 0, w, h, (Color){32, 18, 6, 150});
+  Rectangle box = {(w - 296) / 2.0f, (h - 146) / 2.0f, 296, 146};
+  DrawRectangleRounded(box, .15f, 8, GetColor(0xfff6e8ff));
+  const char *text = status_text(false);
+  DrawText(text, (w - MeasureText(text, 20)) / 2, (int)box.y + 32, 20, GetColor(0x3d2814ff));
+  if (ui_button((Rectangle){box.x + 16, box.y + 86, 126, 40}, "View board", true, input)) *action = 6;
+  if (ui_button((Rectangle){box.x + 154, box.y + 86, 126, 40}, "Play again", true, input)) *action = 1;
 }
 
 void gui_draw_board(float x0, float y0, float r, float gap, int screen_h, bool input) {
@@ -804,9 +682,7 @@ void gui_draw_board(float x0, float y0, float r, float gap, int screen_h, bool i
 static int render_frame(bool input) {
   frame_busy = true;
 
-  pthread_mutex_lock(&result_mu);
-  bool searching = search_inflight;
-  pthread_mutex_unlock(&result_mu);
+  bool searching = !game_over && game.turn != player_color;
 
   BeginDrawing();
   ClearBackground(GetColor(0xe8b061ff));
@@ -831,15 +707,17 @@ static int render_frame(bool input) {
   }
   float x0 = (float)w * 0.5f;
   float y0 = area_h * 0.5f;
-  bool board_input = input && !modal_open;
+  bool board_input = input && !modal_open && !result_open;
   gui_draw_board(x0, y0, 15.0f * scale, 5.0f * scale, h, board_input);
-  draw_score_hud(scale);
+  if (!match.first_at) draw_score_hud(scale);
 
   int action = 0;
-  draw_bottom_bar(w, h, searching, board_input, &action);
+  draw_bottom_bar(w, h, searching, board_input && !result_open, &action);
   if (modal_open) {
     action = 0;
     draw_new_game_modal(w, h, input, &action);
+  } else if (result_open) {
+    draw_result_modal(w, h, input && !board_input, &action);
   }
 
   if (input) {
@@ -870,21 +748,36 @@ static void on_window_size(GLFWwindow *window, int width, int height) {
 
 static void print_usage(FILE *out) {
   fprintf(out,
-          "usage: checkers_gui [-t N | --threads N] [-h | --help]\n"
+          "usage: checkers_gui [-t N | --threads N] [--no-book | --fixed-book] [--no-ponder] [-h | --help]\n"
           "  -t N, --threads N, -t=N, --threads=N\n"
           "      search threads, N >= 1 (default: one per hardware thread)\n"
+          "  --no-book        Skip the built-in opening book\n"
+          "  --fixed-book     Always use the primary book line\n"
+          "  --no-ponder      Do not search during the player's turn\n"
           "  -h, --help\n"
           "      show this help and exit\n");
 }
 
 /* 0: run. 1: help, exit 0. -1: bad arguments, exit 2. */
-static int parse_thread_args(int argc, char **argv, int *threads) {
+static int parse_args(int argc, char **argv, int *threads) {
   *threads = 0;
   for (int i = 1; i < argc; i++) {
     const char *arg = argv[i];
     if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) {
       print_usage(stdout);
       return 1;
+    }
+    if (strcmp(arg, "--no-book") == 0) {
+      ai.use_book = false;
+      continue;
+    }
+    if (strcmp(arg, "--fixed-book") == 0) {
+      fixed_book = true;
+      continue;
+    }
+    if (strcmp(arg, "--no-ponder") == 0) {
+      ai.ponder_ms = 0;
+      continue;
     }
     const char *value = NULL;
     if (strcmp(arg, "-t") == 0 || strcmp(arg, "--threads") == 0) {
@@ -921,22 +814,24 @@ static int parse_thread_args(int argc, char **argv, int *threads) {
 
 int main(int argc, char **argv) {
   int threads = 0;
-  int parsed = parse_thread_args(argc, argv, &threads);
+  int parsed = parse_args(argc, argv, &threads);
   if (parsed > 0) {
     return 0;
   }
   if (parsed < 0) {
     return 2;
   }
-  ai_threads = threads;
+  ai.threads = threads;
+  book_enabled = ai.use_book;
   player_color = PIECE_RED;
 
   init_zobrist();
-  reset_position();
 
   SetTraceLogLevel(LOG_NONE);
   SetConfigFlags(FLAG_MSAA_4X_HINT | FLAG_WINDOW_HIGHDPI | FLAG_WINDOW_RESIZABLE);
   InitWindow(SCREEN_WIDTH, SCREEN_HEIGHT, "Chinese Checkers");
+  request_new_game();
+  modal_open = true;
   SetWindowMinSize(MIN_SCREEN_WIDTH, MIN_SCREEN_HEIGHT);
   SetTargetFPS(60);
   /* GetWindowHandle returns a platform-native handle on macOS and Windows. */
@@ -959,6 +854,7 @@ int main(int argc, char **argv) {
         modal_open = false;
       }
     } else if (key == KEY_N) {
+      next_handicap = match.handicap;
       modal_open = true;
     } else if (key == KEY_R || key == KEY_Z) {
       undo_turn();
@@ -966,6 +862,7 @@ int main(int argc, char **argv) {
 
     int action = render_frame(true);
     if (action == 1) {
+      next_handicap = match.handicap;
       modal_open = true;
     } else if (action == 2) {
       undo_turn();
@@ -975,6 +872,8 @@ int main(int argc, char **argv) {
       choose_color(PIECE_GREEN);
     } else if (action == 5) {
       modal_open = false;
+    } else if (action == 6) {
+      result_open = false;
     }
 
     frames++;
@@ -986,8 +885,7 @@ int main(int argc, char **argv) {
     }
   }
 
-  atomic_store(&search_cancel, true);
-  join_search_thread();
+  ai_stop(&ai);
   if (window) {
     glfwSetWindowSizeCallback(window, raylib_window_size);
   }

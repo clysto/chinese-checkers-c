@@ -19,8 +19,9 @@ static void check_start(enum color_t player, int extra) {
   struct game_t g, before[8];
   struct move_t moves[8];
   match_start(&match, &g, player, extra);
+  CHECK(match.player == (extra ? PIECE_RED : player));
   for (int i = 0; i < 8; ++i) {
-    enum color_t expected = extra ? (i < extra ? player : player ^ ((i - extra) & 1)) : (i & 1);
+    enum color_t expected = i < extra ? PIECE_RED : (i - extra) & 1;
     CHECK(g.turn == expected);
     CHECK(match_opening_turns(&match, i) == (extra && i <= extra ? extra + 1 - i : 0));
     struct move_t options[MAX_MOVES];
@@ -68,7 +69,7 @@ static void check_finish(enum color_t winner, int missing) {
   uint64_t hist[128] = {g.hash};
   CHECK(game_is_move_valid(&g, &end));
   match_play(&match, &g, end, 1);
-  CHECK(match.winner == winner && match.first_at == 1);
+  CHECK(match.first_side == winner && match.first_at == 1);
   int exact = cc_solo_distance(g.turn, trailing, NULL);
   int count = 1;
   while (match_status(&match, &g, hist, count) < 2) {
@@ -81,7 +82,9 @@ static void check_finish(enum color_t winner, int missing) {
     uint64_t hash = g.hash;
     CHECK(hash == game_hash(&g));
   }
-  CHECK(match_status(&match, &g, hist, count) == 2 + (int)winner);
+  int gap = count - match.first_at - (winner == PIECE_RED);
+  CHECK(match_gap(&match, count) == gap);
+  CHECK(match_status(&match, &g, hist, count) == (gap ? 2 + (int)winner : 4));
   CHECK(g.board.red == INITIAL_GREEN && g.board.green == INITIAL_RED);
   CHECK(!match_finish_move(&g, &end));
   if (exact >= 0) CHECK(count - match.first_at == exact);
@@ -94,8 +97,51 @@ static void check_finish(enum color_t winner, int missing) {
   check_same(g, orig);
 }
 
+static void check_last_round(int extra) {
+  struct match_t m;
+  struct game_t g;
+  match_start(&m, &g, PIECE_GREEN, extra);
+  struct move_t red = {4, 3}, green = {76, 77}, reply;
+  g.board.red = INITIAL_GREEN ^ MASK_AT(3) ^ MASK_AT(4);
+  g.board.green = INITIAL_RED ^ MASK_AT(77) ^ MASK_AT(76);
+  game_hash(&g);
+  struct game_t start = g;
+  int ply = 81 + extra;
+  match_play(&m, &g, red, ply);
+  CHECK(match_status(&m, &g, NULL, ply) == PIECE_GREEN);
+  CHECK(match_gap(&m, ply) == 0);
+  CHECK(match_finish_move(&g, &reply) && reply.src == green.src && reply.dst == green.dst);
+  struct game_t waiting = g;
+  match_play(&m, &g, green, ply + 1);
+  CHECK(match_status(&m, &g, NULL, ply + 1) == 4 && match_gap(&m, ply + 1) == 0);
+  match_undo(&m, &g, green, ply + 1);
+  check_same(g, waiting);
+  CHECK(match_status(&m, &g, NULL, ply) == PIECE_GREEN);
+  match_undo(&m, &g, red, ply);
+  check_same(g, start);
+  CHECK(m.first_at == 0);
+
+  /* Green needs two moves, only the second counts towards the margin. */
+  g.board.green ^= MASK_AT(76) | MASK_AT(75);
+  game_hash(&g);
+  match_play(&m, &g, red, ply);
+  match_play(&m, &g, (struct move_t){75, 76}, ply + 1);
+  CHECK(match_status(&m, &g, NULL, ply + 1) == PIECE_GREEN && !match_gap(&m, ply + 1));
+  match_play(&m, &g, green, ply + 2);
+  CHECK(match_status(&m, &g, NULL, ply + 2) == 2 && match_gap(&m, ply + 2) == 1);
+
+  /* Green finishes first, so Red has already used its move this round. */
+  match_start(&m, &g, PIECE_RED, extra);
+  g = start;
+  game_apply_null_move(&g);
+  match_play(&m, &g, green, ply + 1);
+  match_play(&m, &g, red, ply + 2);
+  CHECK(match_status(&m, &g, NULL, ply + 2) == 3 && match_gap(&m, ply + 2) == 1);
+}
+
 int main(void) {
   init_zobrist();
+  for (int extra = 0; extra <= 3; ++extra) check_last_round(extra);
   for (int side = 0; side < 2; ++side) {
     for (int extra = 0; extra <= 3; ++extra) check_start(side, extra);
     for (int i = 0; i < 100; ++i) check_finish(side, 1 + i % 10);

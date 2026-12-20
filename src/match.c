@@ -3,9 +3,12 @@
 #include "endgame.h"
 
 void match_start(struct match_t *match, struct game_t *game, int player, int handicap) {
-  *match = (struct match_t){.handicap = handicap >= 1 && handicap <= 3 ? handicap : 0};
+  if (handicap < 0 || handicap > 3) handicap = 0;
+  *match = (struct match_t){
+    .player = !handicap && player == PIECE_GREEN ? PIECE_GREEN : PIECE_RED,
+    .handicap = handicap,
+  };
   init_game(game);
-  if (match->handicap && player == PIECE_GREEN) game_apply_null_move(game);
 }
 
 int match_opening_turns(const struct match_t *match, int ply) {
@@ -19,7 +22,7 @@ void match_play(struct match_t *match, struct game_t *game, struct move_t move, 
     game_apply_null_move(game);
   } else if (is_game_over(game)) {
     match->first_at = ply;
-    match->winner = side;
+    match->first_side = side;
   }
 }
 
@@ -30,11 +33,18 @@ void match_undo(struct match_t *match, struct game_t *game, struct move_t move, 
   if (ply == match->first_at) match->first_at = 0;
 }
 
+int match_gap(const struct match_t *match, int ply) {
+  if (!match->first_at || ply <= match->first_at) return 0;
+  /* Green still has the reply in the round Red finishes. The handicap
+   * precedes normal play and stays credited to Red. */
+  return ply - match->first_at - (match->first_side == PIECE_RED);
+}
+
 int match_status(const struct match_t *match, const struct game_t *game,
                  const uint64_t *history, int ply) {
   if (match->first_at) {
     if (game->board.red == INITIAL_GREEN && game->board.green == INITIAL_RED)
-      return 2 + match->winner;
+      return match_gap(match, ply) ? 2 + match->first_side : 4;
   } else if (game_threefold(history, ply, game->hash)) {
     return 4;
   }
@@ -101,11 +111,12 @@ static bool fill_hole(struct game_t *game, struct move_t *out) {
 }
 
 /* Search the real board, including the winner's stationary stones. Connect
- * up to two extra moves to the existing five-move solo endgame table. */
+ * up to two extra moves to the solo endgame table. */
 bool match_finish_move(struct game_t *game, struct move_t *move) {
   bool red_done = game->board.red == INITIAL_GREEN;
   bool green_done = game->board.green == INITIAL_RED;
   if (red_done == green_done || (game->turn == PIECE_RED) == red_done) return false;
+  if (cc_finish_in_one(game, move)) return true;
   uint128_t pieces = own(game);
   if (cc_solo_distance(game->turn, pieces, move) > 0 && game_is_move_valid(game, move))
     return true;

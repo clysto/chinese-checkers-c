@@ -16,8 +16,9 @@ zig cc -target wasm32-wasi -mcpu=mvp -mexec-model=reactor \
 if [ ! -f "$dir/project.config.json" ]; then
   cp wechat/game/project.config.json "$dir/"
 fi
-cp wechat/game/game.js wechat/game/game.json wechat/board.js wechat/board-art.js wechat/sound.js "$dir/"
+cp wechat/game/game.js wechat/game/game.json wechat/board.js wechat/board-art.js wechat/motion.js wechat/sound.js "$dir/"
 cp wechat/sounds/*.mp3 "$dir/sounds/"
 cp wechat/worker.js "$dir/workers/engine.js"
 cp wechat/branding/icon-144.png "$dir/icon.png"
+cp wechat/branding/home.png "$dir/"
 echo "Built $dir"

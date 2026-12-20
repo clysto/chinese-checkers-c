@@ -14,7 +14,7 @@ if (process.argv[2] === '--help') {
   console.log(usage + `
 需要 Node.js、Zig 和 sh，无需微信开发者工具或上传密钥。
 默认地址为 http://127.0.0.1:4173/，指定端口 0 可自动选择空闲端口。
-刷新页面会重新构建并开始新对局。右上角可切换预览尺寸，按 Ctrl+C 停止服务。`)
+刷新页面会重新构建并回到主页。右上角可切换预览尺寸，按 Ctrl+C 停止服务。`)
   process.exit(0)
 }
 const port = Number(process.argv[2] || 4173)
@@ -26,7 +26,7 @@ if (!Number.isInteger(port) || port < 0 || port > 65535 || process.argv.length >
 // Run the Mini Game's CommonJS modules in their own scopes without eval or
 // a bundler. Keep the adapter out of the package sent to WeChat.
 function entry() {
-  const modules = ['sound', 'board-art', 'board', 'game'].map(name => {
+  const modules = ['sound', 'board-art', 'motion', 'board', 'game'].map(name => {
     const source = fs.readFileSync(path.join(game, name + '.js'), 'utf8')
     return `define('./${name}', (module, require, wx) => {\n${source}\n})`
   })
@@ -39,6 +39,7 @@ const files = new Map([
   ['/worker.js', path.join(browser, 'worker.js')],
   ['/workers/engine.js', path.join(game, 'workers/engine.js')],
   ['/checkers.wasm', path.join(game, 'checkers.wasm')],
+  ['/home.png', path.join(game, 'home.png')],
   ['/icon.png', path.join(game, 'icon.png')]
 ])
 for (const name of fs.readdirSync(path.join(__dirname, 'sounds'))) {

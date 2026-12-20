@@ -105,10 +105,8 @@ void clear_killer_moves(void);
 
 void search_reset_heuristics(void);
 
-/* own_in_goal: how many of the mover's marbles sit in the target triangle.
- * Backward jumps are skipped even when the move is a transposition or killer
- * hit, except while entering or filling the camp. Returns true when the move
- * should be skipped. */
+/* Non-root moves that retreat more than one row are skipped, including
+ * transposition and killer moves. The root always considers all moves. */
 bool search_prune_backward(enum color_t color, int src, int dst, bool special,
                            int own_in_goal);
 

@@ -1,9 +1,9 @@
 #include "endgame.h"
 #include <stddef.h>
 
-/* 87,205 distinct boards within five moves of the red target. The
- * opposite color uses the same table after a 180 degree rotation. */
-#define TABLE_BITS 18
+/* 508,691 boards within six moves of the red target. Keep the load
+ * below 50% for linear probing. Green reuses the table by rotation. */
+#define TABLE_BITS 20
 #define TABLE_SIZE (1u << TABLE_BITS)
 struct solo_slot {
   uint64_t low;
@@ -96,6 +96,37 @@ int cc_solo_distance(enum color_t color, uint128_t pieces, struct move_t *first)
     }
   }
   return s->depth_plus_one - 1;
+}
+
+/* Count whole shortest sequences, including branches that later merge.
+ * Only follow moves that decrease distance, stopping at the third plan. */
+static int shortest_plans(uint128_t pieces, int left, int limit) {
+  if (left == 1) return 1;
+  struct board_t board = {.red = pieces};
+  struct move_t moves[MAX_MOVES];
+  int n = gen_moves(&board, pieces, moves, MAX_MOVES);
+  int count = 0;
+  for (int i = 0; i < n && count < limit; ++i) {
+    uint128_t next = pieces ^ MASK_AT(moves[i].src) ^ MASK_AT(moves[i].dst);
+    if (cc_solo_distance(PIECE_RED, next, NULL) == left - 1)
+      count += shortest_plans(next, left - 1, limit - count);
+  }
+  return count;
+}
+
+uint128_t cc_solo_puzzle(uint32_t seed, int moves) {
+  if (moves < 1 || moves > SOLO_MAX_MOVES) return 0;
+  /* An odd stride visits every slot of the power-of-two table. Only
+   * inspect candidates on demand, off the normal game startup path. */
+  unsigned stride = (seed >> TABLE_BITS) * 2u + 1;
+  for (unsigned i = 0; i < TABLE_SIZE; ++i, seed += stride) {
+    const struct solo_slot *s = &table[seed & (TABLE_SIZE - 1)];
+    if (s->depth_plus_one != moves + 1) continue;
+    uint128_t pieces = ((uint128_t)s->high << 64) | s->low;
+    int plans = shortest_plans(pieces, moves, 3);
+    if (plans == 1 || plans == 2) return rotate_board(pieces);
+  }
+  return 0;
 }
 
 bool cc_separated(const struct board_t *board) {

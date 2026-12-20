@@ -27,7 +27,23 @@ def render(name, hits, peak, chime=False):
             impact = (0.04 if chime else 0.56) * noise.uniform(-1, 1) * exp(-t / .0024)
             attack = 1 - exp(-t / (.0025 if chime else .00025))
             samples[offset + i] += gain * (tone + impact) * attack
+    encode(name, samples, peak)
 
+
+def retry():
+    # Two rounded, descending beeps in one clip so the gap is stable on phones.
+    samples = [0.] * round(.38 * RATE)
+    for start, hz, duration in [(0, 493.88, .135), (.18, 369.99, .19)]:
+        offset = round(start * RATE)
+        for i in range(round(duration * RATE)):
+            t = i / RATE
+            phase = 2 * pi * hz * (t - .06 * t * t / duration)
+            envelope = sin(.5 * pi * min(1, t / .012, (duration - t) / .055)) ** 2
+            samples[offset + i] = envelope * (sin(phase) + .16 * sin(2 * phase) + .07 * sin(3 * phase))
+    encode('retry', samples, .29)
+
+
+def encode(name, samples, peak):
     scale = 32767 * peak / max(map(abs, samples))
     pcm = array('h', (round(v * scale * min(1, (len(samples) - i) / 600))
                       for i, v in enumerate(samples)))
@@ -49,3 +65,4 @@ if __name__ == '__main__':
                    (.35, 1046.5, 1), (.35, 523.25, .37)], .44, True)
     render('loss', [(0, 587.33, .87), (.155, 493.88, .7), (.32, 392, .9)], .36, True)
     render('draw', [(0, 523.25, .8), (.17, 587.33, .65), (.17, 392, .53)], .35, True)
+    retry()

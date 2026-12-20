@@ -2,6 +2,7 @@
 #include <time.h>
 
 #include "ai.h"
+#include "endgame.h"
 #include "match.h"
 
 /* The worker supplies milliseconds as a JS Number. Keep WASI's i64 clock
@@ -23,11 +24,13 @@ static struct ai_player ai = {.threads = 1, .move_ms = 5000, .ponder_ms = 15000,
 static uint64_t *history;
 static struct move_t *moves;
 static int count, capacity;
+static int puzzle_goal;  /* Zero in a regular match. */
 
 #define EXPORT(name) __attribute__((export_name(#name))) int name
 
 EXPORT(reset)(uint32_t seed, int seconds, int player, int handicap) {
   ai_stop(&ai);
+  puzzle_goal = 0;
   ai.book_seed = seed;
   ai.move_ms = (seconds == 8 || seconds == 10) ? seconds * 1000 : 5000;
   init_zobrist();
@@ -36,6 +39,16 @@ EXPORT(reset)(uint32_t seed, int seconds, int player, int handicap) {
   search_reset_heuristics();
   count = 0;
   return count;
+}
+
+EXPORT(puzzle)(uint32_t seed, int goal) {
+  if (goal < 4 || goal > SOLO_MAX_MOVES) return -1;
+  reset(seed, 5, PIECE_GREEN, 0);
+  puzzle_goal = goal;
+  game.turn = PIECE_GREEN;
+  game.board = (struct board_t){.green = cc_solo_puzzle(seed, goal)};
+  game_hash(&game);
+  return game.board.green ? 0 : -1;
 }
 
 EXPORT(piece)(int p) {
@@ -47,11 +60,25 @@ EXPORT(piece)(int p) {
 
 /* During the finish, only the trailing side still moves. */
 EXPORT(status)(void) {
+  if (puzzle_goal) {
+    /* Score only the completed board. A detour may leave the solo table. */
+    if (game.board.green != INITIAL_RED) return PIECE_GREEN;
+    return count == puzzle_goal ? 3 : 2;
+  }
   return match_status(&match, &game, history, count);
 }
 
 EXPORT(first_at)(void) {
   return match.first_at;
+}
+
+EXPORT(player_color)(void) {
+  return match.player;
+}
+
+EXPORT(move_gap)(void) {
+  if (puzzle_goal) return status() == 2 ? count - puzzle_goal : 0;
+  return match_gap(&match, count);
 }
 
 EXPORT(opening_turns)(void) {
@@ -70,6 +97,21 @@ EXPORT(legal)(int src, int dst) {
   return game_is_move_valid(&game, &m);
 }
 
+/* The worker reads this list synchronously while building one snapshot. */
+static struct move_t options[MAX_MOVES];
+static int option_count;
+
+EXPORT(list_moves)(void) {
+  uint128_t own = game.turn == PIECE_RED ? game.board.red : game.board.green;
+  option_count = gen_moves(&game.board, own, options, MAX_MOVES);
+  return option_count;
+}
+
+EXPORT(move_at)(int index) {
+  if ((unsigned)index >= (unsigned)option_count) return -1;
+  return options[index].src * 81 + options[index].dst;
+}
+
 /* Return the new ply count or -1 on failure. */
 EXPORT(play)(int src, int dst) {
   if (status() >= 2 || !legal(src, dst)) return -1;
@@ -85,7 +127,12 @@ EXPORT(play)(int src, int dst) {
   }
   history[count] = game.hash;
   moves[count] = (struct move_t){src, dst};
-  match_play(&match, &game, moves[count], count + 1);
+  if (puzzle_goal) {
+    game_apply_move(&game, &moves[count]);
+    game_apply_null_move(&game);
+  } else {
+    match_play(&match, &game, moves[count], count + 1);
+  }
   count++;
   if (match.first_at || status() >= 2) ai_stop(&ai);
   return count;
@@ -94,7 +141,7 @@ EXPORT(play)(int src, int dst) {
 /* Called after each change of position. Preserve the previous job until
  * ai_position has compared the played move with its prediction. */
 EXPORT(begin_search)(int player) {
-  if ((unsigned)player > 1 || status() >= 2) return 0;
+  if (puzzle_goal || (unsigned)player > 1 || status() >= 2) return 0;
   if (match.first_at || opening_turns() > 1) {
     ai_stop(&ai);
     return 1;
@@ -124,7 +171,7 @@ EXPORT(reply)(int player) {
 
 EXPORT(undo)(int player) {
   /* Preserve the AI's opening when the human plays green. */
-  if ((unsigned)player > 1 || !count ||
+  if (puzzle_goal || (unsigned)player > 1 || !count ||
       (!match.handicap && player == PIECE_GREEN && count == 1)) return count;
   ai_stop(&ai);
   do {

@@ -130,17 +130,23 @@ function piece(ctx, x, y, color) {
   ctx.stroke()
 }
 
-// Cache the grain and carved holes once per size, including during AI search.
+// Keep the sprites small: drawing a crop of the full-size board twenty
+// times can force a large texture copy for every single marble.
 function createSurface(step, dpr) {
   if (!wx.createOffscreenCanvas) return null
   const unit = Math.ceil(step * Math.min(dpr, 3))
   try {
-    const surface = wx.createOffscreenCanvas({ type: '2d', width: 10 * unit, height: 16 * unit })
-    const ctx = surface.getContext('2d')
+    const board = wx.createOffscreenCanvas({ type: '2d', width: 10 * unit, height: 16 * unit })
+    const ctx = board.getContext('2d')
     ctx.scale(unit, unit)
     ctx.translate(5, 8)
     wood(ctx)
-    return surface
+    const marbles = wx.createOffscreenCanvas({ type: '2d', width: 2 * unit, height: unit })
+    const m = marbles.getContext('2d')
+    m.scale(unit, unit)
+    piece(m, .5, .5, 1)
+    piece(m, 1.5, .5, 2)
+    return { board, marbles, unit }
   } catch (_) {
     return null
   }
@@ -153,7 +159,7 @@ function drawBoard(ctx, layout, state, selected) {
   ctx.save()
   ctx.translate(cx, cy)
   ctx.scale(step, step)
-  if (surface) ctx.drawImage(surface, -5, -8, 10, 16)
+  if (surface) ctx.drawImage(surface.board, -5, -8, 10, 16)
   else wood(ctx)
   points.forEach(({ x, y }, i) => {
     const p = player === 1 ? 80 - i : i
@@ -165,8 +171,12 @@ function drawBoard(ctx, layout, state, selected) {
       ctx.stroke()
       if (pieces[p]) disc(ctx, x, y, .437, '#fff7d7')
     }
-    if (pieces[p]) piece(ctx, x, y, pieces[p])
-    else if (valid.includes(p)) {
+    if (pieces[p]) {
+      if (surface) {
+        const { marbles, unit } = surface
+        ctx.drawImage(marbles, (pieces[p] - 1) * unit, 0, unit, unit, x - .5, y - .5, 1, 1)
+      } else piece(ctx, x, y, pieces[p])
+    } else if (valid.includes(p)) {
       disc(ctx, x, y, .355, '#a95d0b')
       disc(ctx, x, y, .32, '#fff8c9')
       disc(ctx, x, y, .249, '#ffa600')

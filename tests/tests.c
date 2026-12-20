@@ -431,6 +431,25 @@ static void test_endgame_win(void) {
   EXPECT(term <= -SCORE_WIN + 1);
 }
 
+static void test_equalizing_jump(void) {
+  struct game_t g;
+  setup_mate_in_one(&g);
+  g.board.green = INITIAL_RED ^ MASK_AT(70) ^ MASK_AT(68);
+  game_hash(&g);
+  struct move_t red = {4, 3}, reply;
+  game_apply_move(&g, &red);
+  EXPECT(cc_finish_in_one(&g, &reply));
+  EXPECT(reply.src == 68 && reply.dst == 70 && game_is_move_valid(&g, &reply));
+  EXPECT(game_evaluate(&g) == 0 && classic_evaluate(&g) == 0);
+  EXPECT(think(&g, NULL, NULL, NULL) == 0);
+
+  /* A missing bridge turns the same relative positions into a Red win. */
+  g.board.green = INITIAL_RED ^ MASK_AT(53) ^ MASK_AT(51);
+  game_hash(&g);
+  EXPECT(!cc_finish_in_one(&g, NULL));
+  EXPECT(game_evaluate(&g) == -SCORE_WIN);
+}
+
 static void test_tt_persists_across_moves(void) {
   clear_hash_table();
   search_reset_heuristics();
@@ -896,6 +915,22 @@ static uint128_t reference_destinations(uint128_t occupied, int src) {
   return (steps | reached) & ~MASK_AT(src);
 }
 
+static void test_jump_cache(void) {
+  /* 36 -> 38 -> 40 -> 42. The far bridge and landing are both beyond
+   * the first hop. Change them without moving the source marble. */
+  struct board_t b = {.red = MASK_AT(36), .green = MASK_AT(37) | MASK_AT(39)};
+  const int toggle[] = {80, 41, 42, 42, 39, 39, 41, 80};
+  struct move_t moves[MAX_MOVES];
+  for (int i = 0; i <= 8; i++) {
+    if (i) b.green ^= MASK_AT(toggle[i - 1]);
+    int n = gen_moves(&b, b.red, moves, MAX_MOVES);
+    uint128_t targets = 0;
+    for (int j = 0; j < n; ++j) targets |= MASK_AT(moves[j].dst);
+    EXPECT(targets == reference_destinations(b.red | b.green, 36));
+    EXPECT(!!(targets & MASK_AT(42)) == (i == 2 || i == 4 || i == 6));
+  }
+}
+
 static void test_fast_features(void) {
   uint64_t rng = 20261219;
   for (int trial = 0; trial < 2000; trial++) {
@@ -954,20 +989,15 @@ static void test_fast_features(void) {
   }
 }
 
-static void test_solo_table(void) {
+static void check_solo_path(const int start[10], int distance) {
   struct game_t game;
   init_game(&game);
   struct move_t m;
-  EXPECT(!cc_separated(&game.board));
-  EXPECT(cc_solo_distance(PIECE_RED, INITIAL_RED, &m) == -1);
-  EXPECT(m.src == -1 && m.dst == -1);
-  EXPECT(cc_solo_distance(PIECE_GREEN, INITIAL_RED, NULL) == 0);
-  int start[] = {0, 1, 3, 10, 11, 13, 18, 21, 28, 36};
   uint128_t red = 0;
   for (int i = 0; i < 10; i++) {
     red |= MASK_AT(start[i]);
   }
-  for (int d = 5; d > 0; d--) {
+  for (int d = distance; d > 0; d--) {
     struct move_t green;
     EXPECT(cc_solo_distance(PIECE_RED, red, &m) == d);
     EXPECT(cc_solo_distance(PIECE_GREEN, map_bits(red, rot_sq), &green) == d);
@@ -981,6 +1011,52 @@ static void test_solo_table(void) {
   }
   EXPECT(red == INITIAL_GREEN);
   EXPECT(cc_solo_distance(PIECE_RED, red, &m) == 0 && m.src == -1);
+}
+
+static int green_solutions(uint128_t pieces, int left) {
+  if (!left) return pieces == INITIAL_RED;
+  struct board_t board = {.green = pieces};
+  struct move_t moves[MAX_MOVES];
+  int n = gen_moves(&board, pieces, moves, MAX_MOVES);
+  int count = 0;
+  for (int i = 0; i < n; ++i) {
+    uint128_t next = pieces ^ MASK_AT(moves[i].src) ^ MASK_AT(moves[i].dst);
+    if (cc_solo_distance(PIECE_GREEN, next, NULL) == left - 1)
+      count += green_solutions(next, left - 1);
+  }
+  return count;
+}
+
+static void test_solo_puzzles(void) {
+  int single = 0, paired = 0;
+  for (uint32_t i = 0; i < 64; ++i) {
+    uint32_t seed = i * 0x9e3779b9u;
+    int depth = 4 + i % 3;
+    uint128_t pieces = cc_solo_puzzle(seed, depth);
+    EXPECT(popcount_u128(pieces) == 10);
+    EXPECT(cc_solo_distance(PIECE_GREEN, pieces, NULL) == depth);
+    EXPECT(cc_solo_puzzle(seed, depth) == pieces);
+    int plans = green_solutions(pieces, depth);
+    EXPECT(plans == 1 || plans == 2);
+    single += plans == 1;
+    paired += plans == 2;
+  }
+  EXPECT(single && paired);
+  EXPECT(!cc_solo_puzzle(0, 0));
+  EXPECT(!cc_solo_puzzle(0, SOLO_MAX_MOVES + 1));
+}
+
+static void test_solo_table(void) {
+  struct game_t game;
+  init_game(&game);
+  struct move_t m;
+  EXPECT(!cc_separated(&game.board));
+  EXPECT(cc_solo_distance(PIECE_RED, INITIAL_RED, &m) == -1);
+  EXPECT(m.src == -1 && m.dst == -1);
+  EXPECT(cc_solo_distance(PIECE_GREEN, INITIAL_RED, NULL) == 0);
+  check_solo_path((int[]){0, 1, 3, 10, 11, 13, 18, 21, 28, 36}, 5);
+  /* Six marbles outside camp, each can enter in one move. */
+  check_solo_path((int[]){0, 1, 4, 9, 10, 12, 20, 21, 28, 36}, 6);
 
   /* Same last marble, different hole. Green can finish next turn. */
   game.board.green = (INITIAL_RED ^ MASK_AT(77)) | MASK_AT(76);
@@ -999,7 +1075,8 @@ static void test_solo_table(void) {
     EXPECT(hole == 10 ? leaf > 0 : leaf < 0);
     struct search_limits_t lim = {.threads = 1, .max_depth = 2};
     int score = think(&game, &m, &lim, NULL);
-    EXPECT(score == (hole == 10 ? SCORE_WIN - 1 : -SCORE_WIN + 2));
+    /* Red can only draw if Green finishes on the same round. */
+    EXPECT(score == (hole == 10 ? 0 : -SCORE_WIN + 2));
     EXPECT(game_is_move_valid(&game, &m));
   }
   setup_mate_in_one(&game);
@@ -1107,6 +1184,7 @@ int main(void) {
   test_eval_isolation();
   test_prune_policy();
   test_endgame_win();
+  test_equalizing_jump();
   test_tt_persists_across_moves();
   test_threads_one_deterministic();
   test_mate_thread_counts();
@@ -1117,8 +1195,10 @@ int main(void) {
   test_lockless_tt_hammer();
   test_parallel_node_gain();
   test_eval_features();
+  test_jump_cache();
   test_fast_features();
   test_solo_table();
+  test_solo_puzzles();
   test_side_scores();
   test_baseline_legal();
   if (failures == 0) {

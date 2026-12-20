@@ -60,12 +60,17 @@ async function main() {
       const result = await ci.getCompiledResult({ project, setting: { es6: true } }, zip)
       const sounds = fs.readdirSync(path.join(projectPath, 'sounds'))
         .filter(name => name.endsWith('.mp3')).map(name => 'sounds/' + name)
-      for (const file of ['game.js', 'game.json', 'icon.png', 'board.js', 'board-art.js', 'sound.js', ...sounds,
+      for (const file of ['game.js', 'game.json', 'icon.png', 'home.png', 'board.js', 'board-art.js', 'motion.js', 'sound.js', ...sounds,
                           'workers/engine.js', 'checkers.wasm']) {
         if (!result[file]) throw new Error(`编译包缺失 ${file}`)
       }
       if (!fs.readFileSync(path.join(projectPath, 'checkers.wasm')).equals(result['checkers.wasm'])) {
         throw new Error('编译包中的 WASM 与测试版本不一致。')
+      }
+      const config = JSON.parse(result['game.json'])
+      if (config.__warning__) console.warn('miniprogram-ci 配置警告', config.__warning__)
+      if (config.iOSHighPerformance !== true) {
+        throw new Error('编译包未保留 iOS 高性能模式配置。')
       }
       console.log('已完成本地编译检查，未上传。', zip)
       return

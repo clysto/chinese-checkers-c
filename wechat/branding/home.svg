@@ -1,0 +1,138 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="768" height="900" viewBox="0 0 512 600">
+  <title>口袋跳棋首页图案、对局与收官图标</title>
+  <!-- Transparent sprite sheet at 1.5x. Hero 512x480, icons 96x96 at y=496,
+       soft shadow 288x96 at (216,496). -->
+  <defs>
+    <filter id="pillBlur" filterUnits="userSpaceOnUse" x="0" y="0" width="360" height="120">
+      <feGaussianBlur stdDeviation="8"/>
+    </filter>
+    <linearGradient id="wood" x1=".28" y1="0" x2=".68" y2="1">
+      <stop stop-color="#fff9de"/><stop offset=".45" stop-color="#ffebbe"/>
+      <stop offset=".94" stop-color="#ffd991"/><stop offset="1" stop-color="#ffedb1"/>
+    </linearGradient>
+    <linearGradient id="edge">
+      <stop stop-color="#d98639"/><stop offset=".08" stop-color="#f1a64e"/>
+      <stop offset=".44" stop-color="#f9b65b"/><stop offset=".49" stop-color="#ffda82"/>
+      <stop offset=".55" stop-color="#e99843"/><stop offset=".94" stop-color="#bb642c"/>
+      <stop offset="1" stop-color="#df8b3c"/>
+    </linearGradient>
+    <linearGradient id="well" x2="0" y2="1">
+      <stop stop-color="#733d24"/><stop offset=".36" stop-color="#b16a31"/>
+      <stop offset=".89" stop-color="#efb863"/><stop offset="1" stop-color="#ffdb8c"/>
+    </linearGradient>
+    <linearGradient id="gold" x1=".34" y1="0" x2=".64" y2="1">
+      <stop stop-color="#fff79e"/><stop offset=".23" stop-color="#ffdf57"/>
+      <stop offset=".59" stop-color="#ffb212"/><stop offset=".89" stop-color="#f07b0a"/>
+      <stop offset="1" stop-color="#d76514"/>
+    </linearGradient>
+    <linearGradient id="trail" x1="0" y1="1" x2=".77" y2=".03">
+      <stop stop-color="#ff9d06"/><stop offset=".48" stop-color="#ffca37"/>
+      <stop offset=".72" stop-color="#ffe683"/><stop offset="1" stop-color="#ffa413"/>
+    </linearGradient>
+    <radialGradient id="jade" cx=".28" cy=".22" r=".81">
+      <stop stop-color="#b3ffdc"/><stop offset=".21" stop-color="#40f6b8"/>
+      <stop offset=".55" stop-color="#04c597"/><stop offset=".83" stop-color="#009282"/>
+      <stop offset=".96" stop-color="#006961"/><stop offset="1" stop-color="#005950"/>
+    </radialGradient>
+    <radialGradient id="red" cx=".28" cy=".22" r=".81">
+      <stop stop-color="#ffc99e"/><stop offset=".21" stop-color="#ff875c"/>
+      <stop offset=".55" stop-color="#ff4c37"/><stop offset=".83" stop-color="#ec3024"/>
+      <stop offset=".96" stop-color="#cb1727"/><stop offset="1" stop-color="#af1828"/>
+    </radialGradient>
+    <radialGradient id="shadow">
+      <stop stop-color="#673617" stop-opacity=".58"/><stop offset="1" stop-color="#723914" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glint" cx=".43" cy=".05" r=".85">
+      <stop stop-color="#fff" stop-opacity=".62"/><stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </radialGradient>
+    <path id="face" d="M235 173Q256 160 277 173L462 287Q486 302 462 317L277 431Q256 444 235 431L50 317Q26 302 50 287Z"/>
+    <clipPath id="mask"><use xlink:href="#face"/></clipPath>
+    <g id="hole">
+      <ellipse cy="2" rx="26" ry="17" fill="#fffcde"/>
+      <ellipse rx="25" ry="15" fill="url(#well)"/>
+      <path d="M-23 1Q-12-20 20-6Q-6-15-23 1" fill="#6a3719" opacity=".45"/>
+    </g>
+    <path id="spark" d="M0-20Q3-3 18 0Q3 3 0 20Q-3 3-18 0Q-3-3 0-20Z" fill="#ffbd14" stroke="#fff6b2" stroke-width="2"/>
+    <g id="gloss">
+      <path d="M-73-9C-71-77 18-105 62-42C10-64-42-37-73-9" fill="url(#glint)"/>
+      <path d="M-57-31Q-47-53-23-59" stroke="#fff" stroke-width="15" stroke-linecap="round" opacity=".92" fill="none"/>
+      <circle cx="-5" cy="-63" r="4.8" fill="#fffdf9" opacity=".94"/>
+    </g>
+    <g id="greenBall">
+      <circle r="80" fill="url(#jade)"/>
+      <path d="M-51 49Q19 99 65 23Q33 100-51 49" fill="#54f4be" opacity=".75"/>
+      <use xlink:href="#gloss"/>
+    </g>
+    <g id="redBall">
+      <circle r="80" fill="url(#red)"/>
+      <path d="M-46 54Q19 96 65 27Q31 103-46 54" fill="#ffb25d" opacity=".85"/>
+      <use xlink:href="#gloss"/>
+    </g>
+  </defs>
+  <!-- One continuous maple edge with a soft highlight at the front corner. -->
+  <ellipse fill="url(#shadow)" opacity=".32" cx="256" cy="414" rx="187" ry="62"/>
+  <path fill="url(#edge)" d="M38 302H474V320Q474 327.5 462 335L277 449Q256 462 235 449L50 335Q38 327.5 38 320Z"/>
+  <use xlink:href="#face" fill="url(#wood)"/>
+  <g clip-path="url(#mask)" fill="none" stroke="#cc823d" stroke-width="1.8" opacity=".16">
+    <path d="M24 264Q220 256 352 229T500 211M0 287C189 282 263 241 490 245M16 297C162 292 296 239 510 266M4 309C163 297 248 269 397 266S465 257 491 262M23 343C139 317 297 309 525 278M12 357C166 312 408 321 500 289M22 367C170 340 316 324 506 304M97 376C222 358 322 333 463 333M114 411C205 384 360 392 452 351M70 433C140 392 407 393 438 367M122 439Q270 410 410 397"/>
+    <path d="M346 284Q408 259 478 281Q416 297 346 284ZM109 375C234 368 285 329 391 355Q211 392 109 375Z"/>
+  </g>
+  <path d="M106 302L256 210L406 302L256 394ZM106 302H406M181 256H331L181 348H331L181 256" fill="none" stroke="#cc8e47" stroke-width="4" stroke-linejoin="round" opacity=".58"/>
+  <use xlink:href="#hole" x="256" y="210"/>
+  <use xlink:href="#hole" x="181" y="256"/>
+  <use xlink:href="#hole" x="331" y="256"/>
+  <use xlink:href="#hole" x="106" y="302"/>
+  <use xlink:href="#hole" x="256" y="302"/>
+  <use xlink:href="#hole" x="406" y="302"/>
+  <use xlink:href="#hole" x="181" y="348"/>
+  <use xlink:href="#hole" x="331" y="348"/>
+  <use xlink:href="#hole" x="256" y="394"/>
+  <ellipse cx="196" cy="345" rx="113" ry="34" fill="url(#shadow)"/>
+  <ellipse cx="324" cy="289" rx="85" ry="24" fill="url(#shadow)" opacity=".65"/>
+  <!-- Gold jump trail, glass marbles and a jeweled crown. -->
+  <path d="M104 304C49 165 175 56 310 118L280 169C185 98 89 187 104 304Z" fill="#ec8b08"/>
+  <path d="M103 291C54 158 175 59 307 114L280 159C178 98 88 183 103 291Z" fill="url(#trail)"/>
+  <path d="M89 224C93 129 193 84 277 112C193 96 112 133 89 224Z" fill="#fff7bc"/>
+  <use xlink:href="#spark" transform="translate(121 104) scale(1.24)"/>
+  <use xlink:href="#spark" transform="translate(81 146) scale(.66)"/>
+  <use xlink:href="#spark" transform="translate(431 156) scale(.72)"/>
+  <use xlink:href="#spark" transform="translate(453 124) scale(.37)"/>
+  <use xlink:href="#greenBall" transform="translate(182 278) scale(.975)"/>
+  <use xlink:href="#redBall" transform="translate(319 184) scale(1.08)"/>
+  <g transform="translate(342 80) rotate(14)" stroke-linejoin="round">
+    <path d="M-49 20L-60-26L-25-10L0-45L25-10L60-26L49 20Q0 6-49 20Z" fill="url(#gold)" stroke="#e58710" stroke-width="4"/>
+    <path d="M-50-14L-28-4L-44 3ZM-19-5L0-35V2ZM21-2L51-16L44 5Z" fill="#fff2a0" opacity=".76"/>
+    <path d="M-47 14Q0 2 47 14" fill="none" stroke="#fff8ad" stroke-width="5"/>
+    <path d="M0-24L10-12L0 0L-10-12Z" fill="#ec4d27" stroke="#fffaac" stroke-width="3"/>
+    <g fill="url(#gold)" stroke="#e48a12" stroke-width="2">
+      <circle cx="-60" cy="-26" r="7"/><circle cy="-45" r="8"/><circle cx="60" cy="-26" r="7"/>
+    </g>
+  </g>
+  <!-- Match: opposing marbles with a golden flash. -->
+  <g transform="translate(0 496)">
+    <ellipse cx="48" cy="81" rx="41" ry="9" fill="#022623" opacity=".4"/>
+    <use xlink:href="#redBall" transform="translate(30 40) scale(.33)"/>
+    <use xlink:href="#greenBall" transform="translate(66 58) scale(.33)"/>
+    <path d="M69 8L51 43H65L30 88L41 55H26Z" fill="#ffa914" stroke="#214740" stroke-width="5" stroke-linejoin="round"/>
+    <path d="M69 8L51 43H65L30 88L41 55H26Z" fill="url(#gold)" stroke="#fffaaf" stroke-width="2.4" stroke-linejoin="round"/>
+  </g>
+  <!-- Endgame: trophy with jade inlay. -->
+  <g transform="translate(112 496)" stroke-linejoin="round">
+    <ellipse cx="48" cy="85" rx="32" ry="7" fill="#02423b" opacity=".4"/>
+    <path d="M28 21H7Q8 46 33 48M68 21H89Q88 46 63 48" fill="none" stroke="#ffda56" stroke-width="7"/>
+    <path d="M42 54H54V68L69 74H27L42 68Z" fill="url(#gold)"/>
+    <path d="M21 16H75Q73 60 48 61Q23 60 21 16Z" fill="url(#gold)" stroke="#fcaf24" stroke-width="2"/>
+    <rect x="18" y="11" width="60" height="9" rx="4" fill="#fff18f"/>
+    <path d="M29 23Q31 43 39 49L35 23Z" fill="#fff6a7"/>
+    <path d="M48 23L59 36L48 50L37 36Z" stroke="#fff4a1" stroke-width="3" fill="url(#jade)"/>
+    <rect x="22" y="73" width="52" height="12" rx="4" fill="#7c4023" stroke="#ffcd61" stroke-width="3"/>
+    <rect x="35" y="76" width="26" height="6" rx="2" fill="#ffd476"/>
+    <use xlink:href="#spark" transform="translate(81 56) scale(.48)"/>
+  </g>
+  <!-- Bake the shadow into the atlas so all renderers use the same alpha. -->
+  <g transform="translate(216 496) scale(.8)">
+    <rect x="28" y="36" width="304" height="58" rx="29"
+          fill="#0c4236" opacity=".16" filter="url(#pillBlur)"/>
+  </g>
+</svg>

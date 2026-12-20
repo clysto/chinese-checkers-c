@@ -486,18 +486,6 @@ static bool is_repetition(const struct sctx *ctx, uint64_t hash, int ply) {
          game_threefold(ctx->history, ctx->history_len, hash);
 }
 
-static bool terminal_score(const struct game_t *game, int ply, int *out) {
-  if (game->board.red == INITIAL_GREEN) {
-    *out = game->turn == PIECE_RED ? (SCORE_WIN - ply) : (-SCORE_WIN + ply);
-    return true;
-  }
-  if (game->board.green == INITIAL_RED) {
-    *out = game->turn == PIECE_GREEN ? (SCORE_WIN - ply) : (-SCORE_WIN + ply);
-    return true;
-  }
-  return false;
-}
-
 static int nearest_goal_dist(const struct game_t *game, enum color_t color) {
   uint128_t mine = color == PIECE_RED ? game->board.red : game->board.green;
   int best = 99;
@@ -693,7 +681,7 @@ static int negamax(struct worker *w, struct game_t *game, int depth, int alpha, 
     ctx->seldepth = ply;
   }
   int terminal = 0;
-  if (terminal_score(game, ply, &terminal)) {
+  if (game_terminal_score(game, ply, &terminal)) {
     return terminal;
   }
   if (is_repetition(ctx, game->hash, ply)) {
@@ -746,36 +734,61 @@ static int search_moves(struct worker *w, struct game_t *game, int depth, int al
     }
   }
 
-  /* Ordering hints are compared only with generated legal moves. */
   bool have_tt = ttmove.src >= 0;
   struct move_t k0 = w->killers[ply][0];
   struct move_t k1 = w->killers[ply][1];
-  uint128_t from = color == PIECE_RED ? game->board.red : game->board.green;
-  int n = gen_moves(&game->board, from, ctx->moves[ply], MAX_MOVES);
-  for (int i = 0; i < n; i++) {
-    ctx->rank[ply][i] = move_rank(w, color, ctx->moves[ply][i], ttmove, k0, k1);
-  }
-  sort_moves(ctx, ply, n);
-
-  if (n == 0) {
-    return -SCORE_WIN + ply;
+  struct move_t *moves = ctx->moves[ply];
+  int n = 0;
+  bool skipped = false;
+  /* At these depths a child cannot update our own history scores. The
+   * remaining order is the same even if we defer generating it. */
+  bool try_hints = !pv && depth <= 2;
+  if (try_hints) {
+    struct move_t hints[] = {ttmove, k0, k1};
+    for (int j = 0; j < 3; ++j) {
+      struct move_t m = hints[j];
+      if (m.src < 0 || (j > 0 && same_move(m, ttmove)) || (j == 2 && same_move(m, k0)))
+        continue;
+      if (!game_is_move_valid(game, &m)) continue;
+      if (search_prune_backward(color, m.src, m.dst, true, own_goal)) {
+        skipped = true;
+        continue;
+      }
+      moves[n++] = m;
+    }
   }
 
   int alpha_orig = alpha;
   struct move_t best = {-1, -1};
   bool any = false;
-  bool skipped = false;
-
-  for (int i = 0; i < n; i++) {
+  bool generated = false;
+  for (int i = 0; ; ++i) {
+    if (i == n) {
+      if (generated) break;
+      generated = true;
+      uint128_t from = color == PIECE_RED ? game->board.red : game->board.green;
+      int legal = gen_moves(&game->board, from, moves, MAX_MOVES);
+      if (!legal) return -SCORE_WIN + ply;
+      n = 0;
+      for (int j = 0; j < legal; ++j) {
+        struct move_t m = moves[j];
+        bool special = same_move(m, ttmove) || same_move(m, k0) || same_move(m, k1);
+        if (try_hints && special) continue;
+        if (search_prune_backward(color, m.src, m.dst, special, own_goal)) {
+          skipped = true;
+          continue;
+        }
+        moves[n] = m;
+        ctx->rank[ply][n++] = move_rank(w, color, m, ttmove, k0, k1);
+      }
+      if (!n) break;
+      sort_moves(ctx, ply, n);
+      i = 0;
+    }
     if ((i & 3) == 0 && (limits_hit(w) || ctx->halt_reason != 0)) {
       return SCORE_NAN;
     }
-    struct move_t move = ctx->moves[ply][i];
-    bool special = (have_tt && same_move(move, ttmove)) || same_move(move, k0) || same_move(move, k1);
-    if (search_prune_backward(color, move.src, move.dst, special, own_goal)) {
-      skipped = true;
-      continue;
-    }
+    struct move_t move = moves[i];
 
     /* Late-move reductions lost full games against the unreduced baseline:
      * a reduced tactical reply was treated as refuted. Keep every move at
@@ -846,7 +859,7 @@ static int root_search(struct worker *w, struct game_t *game, int depth, int alp
     return SCORE_NAN;
   }
   int terminal = 0;
-  if (terminal_score(game, 0, &terminal)) {
+  if (game_terminal_score(game, 0, &terminal)) {
     *status = ROOT_OK;
     return terminal;
   }
@@ -1410,7 +1423,7 @@ static int think_smp(struct game_t *game, struct move_t *best_move, const struct
 int think(struct game_t *game, struct move_t *best_move, const struct search_limits_t *limits,
           struct search_info_t *info) {
   int terminal = 0;
-  if (terminal_score(game, 0, &terminal) ||
+  if (game_terminal_score(game, 0, &terminal) ||
       (limits && game_threefold(limits->history, limits->history_len, game->hash))) {
     if (best_move) {
       *best_move = (struct move_t){-1, -1};
@@ -1442,7 +1455,7 @@ int alpha_beta_search(struct game_t *game, int depth, int alpha, int beta, struc
   prepare_worker(&worker, &limits);
   if (depth < 1) {
     int terminal;
-    return terminal_score(game, 0, &terminal) ? terminal : evaluate_leaf(&worker.ctx, game);
+    return game_terminal_score(game, 0, &terminal) ? terminal : evaluate_leaf(&worker.ctx, game);
   }
   struct move_t pv = {-1, -1};
   int score = negamax(&worker, game, depth, alpha, beta, 0, true, true, &pv);

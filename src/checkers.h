@@ -101,6 +101,9 @@ void init_game(struct game_t *game);
 bool game_is_move_valid(struct game_t *game, struct move_t *move);
 
 bool is_game_over(struct game_t *game);
+bool cc_finish_in_one(const struct game_t *game, struct move_t *out);
+/* Score the end of alternating play, assuming Green takes an available tie. */
+bool game_terminal_score(const struct game_t *game, int ply, int *out);
 
 /* History excludes the current position. Hashes include the side to move. */
 bool game_threefold(const uint64_t *history, int len, uint64_t hash);

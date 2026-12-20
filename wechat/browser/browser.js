@@ -68,6 +68,14 @@ function createInnerAudioContext() {
   return clip
 }
 
+function pointer(event) {
+  const rect = canvas.getBoundingClientRect()
+  return {
+    clientX: (event.clientX - rect.left) * canvas.clientWidth / rect.width,
+    clientY: (event.clientY - rect.top) * canvas.clientHeight / rect.height
+  }
+}
+
 const wx = {
   createCanvas: () => canvas,
   createOffscreenCanvas({ width, height }) {
@@ -86,11 +94,25 @@ const wx = {
     canvas.addEventListener('pointerdown', event => {
       if (event.button !== 0 || !event.isPrimary) return
       if (audio?.state === 'suspended') audio.resume().catch(console.warn)
-      const rect = canvas.getBoundingClientRect()
-      const clientX = (event.clientX - rect.left) * canvas.clientWidth / rect.width
-      const clientY = (event.clientY - rect.top) * canvas.clientHeight / rect.height
-      callback({ touches: [{ clientX, clientY }] })
+      canvas.setPointerCapture(event.pointerId)
+      callback({ touches: [pointer(event)] })
     })
+  },
+  onTouchMove(callback) {
+    canvas.addEventListener('pointermove', event => {
+      if (event.isPrimary && (event.buttons & 1)) callback({ touches: [pointer(event)] })
+    })
+  },
+  onTouchEnd(callback) {
+    canvas.addEventListener('pointerup', event => {
+      if (event.isPrimary && event.button === 0) callback({ changedTouches: [pointer(event)] })
+    })
+  },
+  onTouchCancel(callback) {
+    canvas.addEventListener('pointercancel', event => {
+      if (event.isPrimary) callback()
+    })
+    window.addEventListener('blur', callback)
   },
   createWorker() {
     const thread = new Worker('worker.js')

@@ -31,27 +31,10 @@ static inline int popcount_u128(uint128_t u) {
 static inline int pop_lsb(uint128_t *u) {
   int i = lsb_u128(*u);
   if (i >= 0) {
-    *u ^= (uint128_t)1 << i;
+    *u &= *u - 1;
   }
   return i;
 }
-
-/* Pack the six jump-relevant neighbor bits into a 0..63 index.
- * Offsets from the source: 1, 2, 9, 11, 18, 19. */
-#define hash_adj(p, adj)                                                       \
-  ((p) > 10                                                                    \
-       ? (((((adj) >> ((p) - 10)) & 2) >> 1) |                                \
-          ((((adj) >> ((p) - 10)) & 4) >> 1) |                                \
-          ((((adj) >> ((p) - 10)) & 0x200) >> 7) |                            \
-          ((((adj) >> ((p) - 10)) & 0x800) >> 8) |                            \
-          ((((adj) >> ((p) - 10)) & 0x40000) >> 14) |                         \
-          ((((adj) >> ((p) - 10)) & 0x80000) >> 14))                          \
-       : (((((adj) << (10 - (p))) & 2) >> 1) |                                \
-          ((((adj) << (10 - (p))) & 4) >> 1) |                                \
-          ((((adj) << (10 - (p))) & 0x200) >> 7) |                            \
-          ((((adj) << (10 - (p))) & 0x800) >> 8) |                            \
-          ((((adj) << (10 - (p))) & 0x40000) >> 14) |                         \
-          ((((adj) << (10 - (p))) & 0x80000) >> 14)))
 
 const int BOARD_DISTANCES[81] = {
     0, 1, 2,  3,  4,  5,  6,  7,  8,   // 0
@@ -248,22 +231,57 @@ uint64_t game_hash(struct game_t *game) {
   return hash;
 }
 
-/* Each landing is expanded exactly once. Jump paths preserve both
- * coordinate parities, so the source cannot serve as a bridge. */
+/* Align the six neighbors at bits 0, 1, 8, 10, 17 and 18 before packing
+ * the index used by JUMP_POSITIONS. Mask first to exclude wraparound. */
+static inline uint128_t step_jumps(uint128_t all, int p) {
+  uint128_t adj = all & ADJ_POSITIONS[p];
+  unsigned w = (unsigned)((adj << 9) >> p);
+  unsigned index = (w & 3u) | ((w >> 6) & 4u) | ((w >> 7) & 8u) | ((w >> 13) & 48u);
+  return JUMP_POSITIONS[p][index];
+}
+
+struct destination_cache {
+  uint128_t relevant, occupied, targets;
+};
+static _Thread_local struct destination_cache last_destinations[81];
+
 static inline uint128_t destinations(uint128_t all, int src) {
-  uint128_t frontier = MASK_AT(src);
-  uint128_t visited = 0;
-  while (frontier) {
-    visited |= frontier;
-    uint128_t jumps = 0;
-    while (frontier) {
-      int dst = pop_lsb(&frontier);
-      uint128_t adj = ADJ_POSITIONS[dst] & all;
-      jumps |= JUMP_POSITIONS[dst][hash_adj(dst, adj)];
-    }
-    frontier = jumps & BOARD_MASK & ~(all | visited);
+  struct destination_cache *cache = &last_destinations[src];
+  if (cache->relevant && (all & cache->relevant) == cache->occupied) {
+    return cache->targets;
   }
-  return (visited | ADJ_POSITIONS[src]) & ~all & ~MASK_AT(src);
+
+  /* A jump preserves both coordinate parities, so the source can never be
+   * a bridge. Mark landings when queued and expand each only once. */
+  uint128_t blocked = all | MASK_AT(src);
+  uint128_t candidates = step_jumps(all, src);
+  uint128_t relevant = ADJ_POSITIONS[src] | candidates | MASK_AT(src);
+  uint128_t todo = candidates & ~blocked;
+  uint128_t reached = todo;
+  while (todo) {
+    int p = pop_lsb(&todo);
+    candidates = step_jumps(all, p);
+    /* Include empty bridge squares and occupied landing squares too. A
+     * change to either can open a route that was previously impossible. */
+    relevant |= ADJ_POSITIONS[p] | candidates;
+    uint128_t next = candidates & ~(blocked | reached);
+    reached |= next;
+    todo |= next;
+  }
+  uint128_t targets = reached | (ADJ_POSITIONS[src] & ~blocked);
+  *cache = (struct destination_cache){relevant, all & relevant, targets};
+  return targets;
+}
+
+bool cc_finish_in_one(const struct game_t *game, struct move_t *out) {
+  uint128_t mine = game->turn == PIECE_RED ? game->board.red : game->board.green;
+  uint128_t goal = game->turn == PIECE_RED ? INITIAL_GREEN : INITIAL_RED;
+  uint128_t outside = mine & ~goal, hole = goal & ~mine;
+  if (!outside || (outside & (outside - 1)) || !hole || (hole & (hole - 1))) return false;
+  int src = lsb_u128(outside);
+  if (!(destinations(game->board.red | game->board.green, src) & hole)) return false;
+  if (out) *out = (struct move_t){src, lsb_u128(hole)};
+  return true;
 }
 
 int gen_moves(const struct board_t *board, uint128_t from, struct move_t *moves,
@@ -459,6 +477,33 @@ static int camp_detour(uint128_t outside, uint128_t holes, enum color_t color) {
   return cost[(1u << n) - 1];
 }
 
+/* Adjacent leaves often share one side completely and differ by one
+ * marble on the other. Updating the XOR also works across undo, null
+ * moves, unrelated positions and evaluation-cache hits. */
+struct piece_terms {
+  uint128_t pieces;
+  int mg, eg, progress, connections;
+};
+static _Thread_local struct piece_terms last_terms[2];
+
+static const struct piece_terms *update_terms(enum color_t color, uint128_t mine) {
+  struct piece_terms *t = &last_terms[color];
+  uint128_t changed = t->pieces ^ (mine & BOARD_MASK);
+  while (changed) {
+    int p = pop_lsb(&changed);
+    int sign = (mine & MASK_AT(p)) ? 1 : -1;
+    int oriented = color == PIECE_RED ? 80 - p : p;
+    int id = SYM_ID[oriented];
+    t->mg += sign * EVAL_W_MG[id];
+    t->eg += sign * EVAL_W_EG[id];
+    t->progress += sign * BOARD_DISTANCES[oriented];
+    /* Change one endpoint at a time so each edge is counted once. */
+    t->connections += sign * popcount_u128(ADJ_POSITIONS[p] & t->pieces);
+    t->pieces ^= MASK_AT(p);
+  }
+  return t;
+}
+
 /* Tuning always requests the full vector. Search can skip zero-weight
  * features, including ADVANCE, without changing the public feature API. */
 static inline bool need_feature(bool full, int id) {
@@ -466,15 +511,17 @@ static inline bool need_feature(bool full, int id) {
 }
 
 static inline void eval_features(const struct board_t *board, enum color_t color,
-                                 int feat[EVAL_FEATURE_COUNT], int *progress, bool full) {
+                                 int feat[EVAL_FEATURE_COUNT], int *progress,
+                                 const struct piece_terms *terms) {
+  bool full = terms == NULL;
   init_geometry();
-  for (int i = 0; i < EVAL_FEATURE_COUNT; i++) {
+  for (int i = full ? 0 : EVAL_PST_COUNT; i < EVAL_FEATURE_COUNT; i++) {
     feat[i] = 0;
   }
   uint128_t mine = color == PIECE_RED ? board->red : board->green;
   uint128_t home = color == PIECE_RED ? INITIAL_RED : INITIAL_GREEN;
   uint128_t goal = goal_masks[color];
-  int prog = 0;
+  int prog = full ? 0 : terms->progress;
   int lag1 = -1;
   int lag2 = -1;
   int conn = 0;
@@ -490,9 +537,12 @@ static inline void eval_features(const struct board_t *board, enum color_t color
     if (p < 0 || p >= 81) {
       continue;
     }
-    int oriented = color == PIECE_RED ? 80 - p : p;
-    feat[SYM_ID[oriented]]++;
-    prog += color == PIECE_GREEN ? BOARD_DISTANCES[p] : 16 - BOARD_DISTANCES[p];
+    if (full) {
+      int oriented = color == PIECE_RED ? 80 - p : p;
+      feat[SYM_ID[oriented]]++;
+      prog += BOARD_DISTANCES[oriented];
+      conn += popcount_u128(ADJ_POSITIONS[p] & mine);
+    }
     int dist = dist_goal[color][p];
     uint128_t forward = destinations(all, p) & forward_mask[color][p];
     feat[EVAL_FT_MOBILITY] += popcount_u128(forward);
@@ -527,7 +577,6 @@ static inline void eval_features(const struct board_t *board, enum color_t color
     } else if (dist > lag2) {
       lag2 = dist;
     }
-    conn += popcount_u128(ADJ_POSITIONS[p] & mine);
   }
   if (lag1 < 0) {
     lag1 = 0;
@@ -539,7 +588,7 @@ static inline void eval_features(const struct board_t *board, enum color_t color
   feat[EVAL_FT_LAG2] = lag2;
   feat[EVAL_FT_GOAL] = popcount_u128(mine & goal);
   feat[EVAL_FT_HOME] = popcount_u128(mine & home);
-  feat[EVAL_FT_CONN] = conn >> 1;
+  feat[EVAL_FT_CONN] = full ? conn >> 1 : terms->connections;
   feat[EVAL_FT_PROG] = prog;
 
   /* A jump never changes parity class. Every surplus marble requires
@@ -565,7 +614,7 @@ static inline void eval_features(const struct board_t *board, enum color_t color
 
 void cc_eval_features(const struct board_t *board, enum color_t color,
                       int feat[EVAL_FEATURE_COUNT], int *progress) {
-  eval_features(board, color, feat, progress, true);
+  eval_features(board, color, feat, progress, NULL);
 }
 
 static int tapered_phase(int red_prog, int green_prog) {
@@ -579,14 +628,13 @@ static int tapered_phase(int red_prog, int green_prog) {
   return ph;
 }
 
-static inline void eval_diff(const struct game_t *game, int diff[EVAL_FEATURE_COUNT],
-                             int *phase, bool full) {
+void cc_eval_diff(const struct game_t *game, int diff[EVAL_FEATURE_COUNT], int *phase) {
   int red[EVAL_FEATURE_COUNT];
   int green[EVAL_FEATURE_COUNT];
   int red_prog = 0;
   int green_prog = 0;
-  eval_features(&game->board, PIECE_RED, red, &red_prog, full);
-  eval_features(&game->board, PIECE_GREEN, green, &green_prog, full);
+  cc_eval_features(&game->board, PIECE_RED, red, &red_prog);
+  cc_eval_features(&game->board, PIECE_GREEN, green, &green_prog);
   for (int i = 0; i < EVAL_FEATURE_COUNT; i++) {
     diff[i] = red[i] - green[i];
   }
@@ -594,10 +642,6 @@ static inline void eval_diff(const struct game_t *game, int diff[EVAL_FEATURE_CO
   if (phase != NULL) {
     *phase = tapered_phase(red_prog, green_prog);
   }
-}
-
-void cc_eval_diff(const struct game_t *game, int diff[EVAL_FEATURE_COUNT], int *phase) {
-  eval_diff(game, diff, phase, true);
 }
 
 void cc_eval_side_scores(const struct game_t *game, int *red_score, int *green_score) {
@@ -707,21 +751,27 @@ static int clamp_eval(int diff) {
   return diff;
 }
 
-static int terminal_eval(const struct game_t *game, int *out) {
+bool game_terminal_score(const struct game_t *game, int ply, int *out) {
   if (game->board.red == INITIAL_GREEN) {
-    *out = game->turn == PIECE_RED ? SCORE_WIN : -SCORE_WIN;
-    return 1;
+    /* Red moved first. At a search leaf Green can still tie on the reply,
+     * including a multi-jump. A live match plays the actual reply. */
+    if (game->turn == PIECE_GREEN && cc_finish_in_one(game, NULL)) {
+      *out = 0;
+    } else {
+      *out = game->turn == PIECE_RED ? SCORE_WIN - ply : -SCORE_WIN + ply;
+    }
+    return true;
   }
   if (game->board.green == INITIAL_RED) {
-    *out = game->turn == PIECE_GREEN ? SCORE_WIN : -SCORE_WIN;
-    return 1;
+    *out = game->turn == PIECE_GREEN ? SCORE_WIN - ply : -SCORE_WIN + ply;
+    return true;
   }
-  return 0;
+  return false;
 }
 
 static int compute_classic(struct game_t *game) {
   int terminal = 0;
-  if (terminal_eval(game, &terminal)) {
+  if (game_terminal_score(game, 0, &terminal)) {
     return terminal;
   }
   int red = eval_side(game, PIECE_RED);
@@ -732,13 +782,23 @@ static int compute_classic(struct game_t *game) {
 
 static int compute_tuned(struct game_t *game) {
   int terminal = 0;
-  if (terminal_eval(game, &terminal)) {
+  if (game_terminal_score(game, 0, &terminal)) {
     return terminal;
   }
-  int diff[EVAL_FEATURE_COUNT];
-  int phase = 0;
-  eval_diff(game, diff, &phase, false);
-  int red_rel = cc_eval_combine(diff, phase, EVAL_W_MG, EVAL_W_EG);
+  const struct piece_terms *r = update_terms(PIECE_RED, game->board.red);
+  const struct piece_terms *g = update_terms(PIECE_GREEN, game->board.green);
+  int red[EVAL_FEATURE_COUNT], green[EVAL_FEATURE_COUNT];
+  eval_features(&game->board, PIECE_RED, red, NULL, r);
+  eval_features(&game->board, PIECE_GREEN, green, NULL, g);
+  int phase = tapered_phase(r->progress, g->progress);
+  int mg = r->mg - g->mg, eg = r->eg - g->eg;
+  for (int i = EVAL_PST_COUNT; i < EVAL_FEATURE_COUNT; ++i) {
+    int diff = red[i] - green[i];
+    if (i == EVAL_FT_TEMPO) diff = game->turn == PIECE_RED ? 1 : -1;
+    mg += diff * EVAL_W_MG[i];
+    eg += diff * EVAL_W_EG[i];
+  }
+  int red_rel = (mg * (EVAL_PHASE_MAX - phase) + eg * phase) / EVAL_PHASE_MAX;
   int stm = game->turn == PIECE_RED ? red_rel : -red_rel;
   return clamp_eval(stm);
 }

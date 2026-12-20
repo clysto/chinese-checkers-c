@@ -30,12 +30,12 @@ static GLFWwindowsizefun raylib_window_size;
 
 struct game_t game;
 int selected = -1;
-enum color_t player_color = PIECE_RED;
 uint128_t selected_moves = 0;
 struct move_t ai_last_move = {-1, -1};
 bool game_over = false;
 static struct match_t match;
-static int next_handicap;
+static bool handicap_enabled;
+static int next_handicap = 1;
 static double finish_time;
 static bool result_open, book_enabled;
 
@@ -86,8 +86,8 @@ static void restore_hud_score(void) {
   hud_ai_score = history[history_len - 1].ai_score;
 }
 
-static void reset_position(void) {
-  match_start(&match, &game, player_color, next_handicap);
+static void reset_position(enum color_t player) {
+  match_start(&match, &game, player, handicap_enabled ? next_handicap : 0);
   ai.use_book = book_enabled && !match.handicap;
   history_len = 0;
   clear_hud_score();
@@ -115,22 +115,21 @@ static void update_ai(void) {
     finish_time = GetTime() + .48;
     return;
   }
-  if (!ai_position(&ai, &game, pos_hist, history_len, game.turn == player_color)) {
+  if (!ai_position(&ai, &game, pos_hist, history_len, game.turn == match.player)) {
     fprintf(stderr, "Cannot start search thread\n");
   }
 }
 
-static void request_new_game(void) {
+static void request_new_game(enum color_t player) {
   ai_stop(&ai);
-  reset_position();
+  reset_position(player);
   ai.book_seed = fixed_book ? 0 : GetRandomValue(1, 0x3fffffff);
   update_ai();
 }
 
 static void choose_color(enum color_t color) {
-  player_color = color;
   modal_open = false;
-  request_new_game();
+  request_new_game(color);
 }
 
 static bool position_finished(void) {
@@ -161,7 +160,7 @@ static bool push_history_and_apply(struct move_t move) {
 }
 
 static bool can_undo_turn(void) {
-  return history_len > (!match.handicap && player_color == PIECE_GREEN ? 1 : 0);
+  return history_len > (!match.handicap && match.player == PIECE_GREEN ? 1 : 0);
 }
 
 static void undo_turn(void) {
@@ -170,7 +169,7 @@ static void undo_turn(void) {
   do {
     match_undo(&match, &game, history[history_len - 1].move, history_len);
     history_len--;
-  } while (history_len > 0 && game.turn != player_color);
+  } while (history_len > 0 && game.turn != match.player);
   result_open = false;
   ai_last_move = (struct move_t){-1, -1};
   selected = -1;
@@ -181,7 +180,7 @@ static void undo_turn(void) {
 }
 
 static void poll_search(void) {
-  if (game_over || game.turn == player_color) return;
+  if (game_over || game.turn == match.player) return;
   if (match.first_at) {
     if (modal_open || GetTime() < finish_time) return;
     struct move_t move;
@@ -210,8 +209,8 @@ static void poll_search(void) {
 }
 
 static void handle_click(int p) {
-  if (game.turn != player_color || game_over) return;
-  bool own = player_color == PIECE_RED ? ((game.board.red >> p) & 1)
+  if (game.turn != match.player || game_over) return;
+  bool own = match.player == PIECE_RED ? ((game.board.red >> p) & 1)
                                        : ((game.board.green >> p) & 1);
   if (own) {
     selected = p;
@@ -337,7 +336,7 @@ static void draw_turn_indicator(Vector2 *corners, float r, float gap) {
   float edge_offset = -4 * r;
   float indicator_x;
   float indicator_y;
-  if (game.turn == player_color) {
+  if (game.turn == match.player) {
     indicator_x = max_x + edge_offset;
     indicator_y = max_y - row_step;
   } else {
@@ -441,7 +440,7 @@ static void format_hud_score(char *dst, size_t cap, const char *who, int score) 
 static void draw_score_hud(float scale) {
   unsigned int ai_rgb;
   unsigned int you_rgb;
-  if (player_color == PIECE_RED) {
+  if (match.player == PIECE_RED) {
     you_rgb = 0xe50000ff;
     ai_rgb = 0x35cc35ff;
   } else {
@@ -501,13 +500,15 @@ static void draw_score_hud(float scale) {
 }
 
 static const char *status_text(bool searching) {
-  if (match.first_at) {
-    int gap = history_len - match.first_at;
+  bool green_to_reply = match.first_side == PIECE_RED && history_len == match.first_at;
+  if (match.first_at && !green_to_reply) {
+    int gap = match_gap(&match, history_len);
+    if (game_over && !gap) return "Draw in the same round";
     if (game_over)
-      return TextFormat("%s by %d move%s", match.winner == player_color ? "You win" : "AI wins",
+      return TextFormat("%s by %d move%s", match.first_side == match.player ? "You win" : "AI wins",
                         gap, gap == 1 ? "" : "s");
-    if (!gap) return game.turn == player_color ? "AI finished. Keep playing" : "You won. AI finishing";
-    return TextFormat("%s played %d extra move%s", game.turn == player_color ? "You" : "AI",
+    if (!gap) return game.turn == match.player ? "AI finished. Keep playing" : "You won. AI finishing";
+    return TextFormat("%s played %d extra move%s", game.turn == match.player ? "You" : "AI",
                       gap, gap == 1 ? "" : "s");
   }
   if (game_over) {
@@ -517,7 +518,7 @@ static const char *status_text(bool searching) {
   if (left) {
     return TextFormat("Your start   %d move%s left", left, left == 1 ? "" : "s");
   }
-  if (searching || game.turn != player_color) {
+  if (searching || game.turn != match.player) {
     return "AI thinking";
   }
   return ai_pondering(&ai) ? "Your turn  (AI pondering)" : "Your turn";
@@ -547,19 +548,28 @@ static void draw_bottom_bar(int w, int h, bool searching, bool input, int *actio
   }
 }
 
+static void open_new_game_modal(void) {
+  handicap_enabled = match.handicap > 0;
+  next_handicap = match.handicap ? match.handicap : 1;
+  modal_open = true;
+}
+
 static void draw_new_game_modal(int w, int h, bool input, int *action) {
   DrawRectangle(0, 0, w, h, (Color){32, 18, 6, 150});
 
   float pad = 18.0f;
   float mw = 300.0f;
-  float mh = 284.0f;
   if (mw > (float)w - 24.0f) {
     mw = (float)w - 24.0f;
   }
-  if (mh > (float)h - 24.0f) {
-    mh = (float)h - 24.0f;
+  float top = ((float)h - 271.0f) / 2.0f;
+  float left = ((float)w - mw) / 2.0f;
+  Rectangle toggle = {left + pad, top + 52, mw - 2 * pad, 34};
+  Vector2 mouse = GetMousePosition();
+  if (input && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && CheckCollisionPointRec(mouse, toggle)) {
+    handicap_enabled = !handicap_enabled;
   }
-  Rectangle box = {((float)w - mw) / 2.0f, ((float)h - mh) / 2.0f, mw, mh};
+  Rectangle box = {left, top, mw, handicap_enabled ? 296.0f : 246.0f};
   DrawRectangleRounded(box, 0.08f, 8, GetColor(0xfff6e8ff));
   DrawRectangleRoundedLinesEx(box, 0.08f, 8, 2.0f, GetColor(0x4b3110ff));
 
@@ -568,47 +578,48 @@ static void draw_new_game_modal(int w, int h, bool input, int *action) {
   int title_w = MeasureText(title, title_size);
   float y = box.y + pad;
   DrawText(title, (int)(box.x + (mw - title_w) / 2.0f), (int)y, title_size, GetColor(0x3d2814ff));
-  y += title_size + 10.0f;
-
-  const char *lead = next_handicap ? TextFormat("You start with %d moves", next_handicap + 1)
-                                   : "Normal start (red first)";
-  DrawText(lead, (int)(box.x + (mw - MeasureText(lead, 17)) / 2), (int)y, 17, GetColor(0x6b4423ff));
-  y += 26.0f;
-  float unit = (mw - 2 * pad - 18) / 4;
-  for (int i = 0; i <= 3; i++) {
-    Rectangle option = {box.x + pad + (unit + 6) * i, y, unit, 34};
-    if (ui_button(option, i ? TextFormat("+%d", i) : "0", true, input)) next_handicap = i;
-    if (i == next_handicap)
-      DrawRectangleRoundedLinesEx(option, .4f, 6, 3, GetColor(0xe79732ff));
+  DrawText("Head start", (int)toggle.x, (int)toggle.y + 8, 18, GetColor(0x6b4423ff));
+  Rectangle track = {toggle.x + toggle.width - 46, toggle.y + 4, 46, 26};
+  DrawRectangleRounded(track, 1, 12, GetColor(handicap_enabled ? 0x2e7d32ff : 0xb6a995ff));
+  DrawCircleV((Vector2){track.x + (handicap_enabled ? 33 : 13), track.y + 13}, 10, WHITE);
+  y = toggle.y + 44;
+  if (handicap_enabled) {
+    float unit = (mw - 2 * pad - 12) / 3;
+    for (int i = 1; i <= 3; i++) {
+      Rectangle option = {box.x + pad + (unit + 6) * (i - 1), y, unit, 34};
+      if (ui_button(option, TextFormat("+%d", i), true, input)) next_handicap = i;
+      if (i == next_handicap)
+        DrawRectangleRoundedLinesEx(option, .4f, 6, 3, GetColor(0xe79732ff));
+    }
+    y += 50.0f;
   }
-  y += 52.0f;
 
   int sub_size = 18;
-  const char *sub = "Play as";
+  const char *sub = handicap_enabled ? TextFormat("You start with %d moves", next_handicap + 1)
+                                     : "Play as (red first)";
   int sub_w = MeasureText(sub, sub_size);
   DrawText(sub, (int)(box.x + (mw - sub_w) / 2.0f), (int)y, sub_size, GetColor(0x6b4423ff));
   y += sub_size + 14.0f;
 
   float gap = 12.0f;
   float bw = (mw - pad * 2.0f - gap) / 2.0f;
-  Rectangle red_r = {box.x + pad, y, bw, 48.0f};
+  Rectangle red_r = {box.x + pad, y, handicap_enabled ? mw - 2 * pad : bw, 48.0f};
   Rectangle green_r = {red_r.x + bw + gap, y, bw, 48.0f};
   y += 48.0f + 16.0f;
   Rectangle cancel_r = {box.x + pad, y, mw - pad * 2.0f, 36.0f};
 
-  if (color_button(red_r, "Red", GetColor(0xc62828ff), GetColor(0xe53935ff), GetColor(0xe50000ff),
-                   input)) {
+  if (color_button(red_r, handicap_enabled ? "Start as Red" : "Red", GetColor(0xc62828ff),
+                   GetColor(0xe53935ff), GetColor(0xe50000ff), input)) {
     *action = 3;
   }
-  if (color_button(green_r, "Green", GetColor(0x2e7d32ff), GetColor(0x43a047ff),
-                   GetColor(0x35cc35ff), input)) {
+  if (!handicap_enabled && color_button(green_r, "Green", GetColor(0x2e7d32ff),
+                                     GetColor(0x43a047ff), GetColor(0x35cc35ff), input)) {
     *action = 4;
   }
   if (ui_button(cancel_r, "Cancel", true, input)) {
     *action = 5;
   }
 
-  Vector2 mouse = GetMousePosition();
   if (input && *action == 0 && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) &&
       !CheckCollisionPointRec(mouse, box)) {
     *action = 5;
@@ -639,7 +650,7 @@ void gui_draw_board(float x0, float y0, float r, float gap, int screen_h, bool i
   int points_len = 0;
 
   foreach_circle(dx, dy, r, gap, p) {
-    _p = player_color == PIECE_RED ? p : 80 - p;
+    _p = match.player == PIECE_RED ? p : 80 - p;
     Vector2 center = {x0 + dx, y0 + dy};
     if (input && mouse.y < (float)(screen_h - BAR_H) &&
         CheckCollisionPointCircle(mouse, center, r) &&
@@ -660,7 +671,7 @@ void gui_draw_board(float x0, float y0, float r, float gap, int screen_h, bool i
   draw_board_background(points, 1.8f * r);
 
   foreach_circle(dx, dy, r, gap, p) {
-    _p = player_color == PIECE_RED ? p : 80 - p;
+    _p = match.player == PIECE_RED ? p : 80 - p;
     gui_draw_circle(x0 + dx, y0 + dy, r, _p);
     if (ai_last_move.src == _p || ai_last_move.dst == _p) {
       DrawRectangleV((Vector2){x0 + dx - marker_half, y0 + dy - marker_half},
@@ -682,7 +693,7 @@ void gui_draw_board(float x0, float y0, float r, float gap, int screen_h, bool i
 static int render_frame(bool input) {
   frame_busy = true;
 
-  bool searching = !game_over && game.turn != player_color;
+  bool searching = !game_over && game.turn != match.player;
 
   BeginDrawing();
   ClearBackground(GetColor(0xe8b061ff));
@@ -823,15 +834,14 @@ int main(int argc, char **argv) {
   }
   ai.threads = threads;
   book_enabled = ai.use_book;
-  player_color = PIECE_RED;
 
   init_zobrist();
 
   SetTraceLogLevel(LOG_NONE);
   SetConfigFlags(FLAG_MSAA_4X_HINT | FLAG_WINDOW_HIGHDPI | FLAG_WINDOW_RESIZABLE);
   InitWindow(SCREEN_WIDTH, SCREEN_HEIGHT, "Chinese Checkers");
-  request_new_game();
-  modal_open = true;
+  request_new_game(PIECE_RED);
+  open_new_game_modal();
   SetWindowMinSize(MIN_SCREEN_WIDTH, MIN_SCREEN_HEIGHT);
   SetTargetFPS(60);
   /* GetWindowHandle returns a platform-native handle on macOS and Windows. */
@@ -854,16 +864,14 @@ int main(int argc, char **argv) {
         modal_open = false;
       }
     } else if (key == KEY_N) {
-      next_handicap = match.handicap;
-      modal_open = true;
+      open_new_game_modal();
     } else if (key == KEY_R || key == KEY_Z) {
       undo_turn();
     }
 
     int action = render_frame(true);
     if (action == 1) {
-      next_handicap = match.handicap;
-      modal_open = true;
+      open_new_game_modal();
     } else if (action == 2) {
       undo_turn();
     } else if (action == 3) {
